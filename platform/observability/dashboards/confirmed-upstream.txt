@@ -26,3 +26,14 @@ analysis_run_info
 analysis_run_metric_phase
 rollout_reconcile_error
 analysis_run_reconcile_error
+#
+# Metrics of the Argo CD application controller (platform/argocd/install, v3.5.6), used by the alerts of
+# platform/observability/monitors/templates/platform-rules.yaml (no dashboard uses them yet). Defined in controller/metrics/metrics.go at the
+# tag v3.5.6 and listed in docs/operator-manual/metrics.md of the same tag, read on 2026-12-19. argocd_app_info (gauge, 1) has the labels
+# namespace, name, project, autosync_enabled, repo, dest_server, dest_namespace, sync_status, health_status and operation; sync_status is
+# Synced, OutOfSync or Unknown (pkg/apis/application/v1alpha1/types.go), health_status is Healthy, Progressing, Suspended, Degraded, Missing
+# or Unknown (gitops-engine/pkg/health/health.go, vendored in the same repository). argocd_app_sync_total (counter) has namespace, name,
+# project, dest_server, phase and dry_run, and is counted only for a finished operation, so phase is Succeeded, Failed or Error
+# (OperationPhase.Completed in gitops-engine/pkg/sync/common/types.go). Served on the controller's port metrics (8082). Not seen on a cluster.
+argocd_app_info
+argocd_app_sync_total

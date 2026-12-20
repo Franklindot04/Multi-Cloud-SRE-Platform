@@ -1,0 +1,94 @@
+{{- if not (has .Values.mode (list "off" "dry-run" "active")) }}
+{{- fail (printf "mode must be off, dry-run or active, not %q" .Values.mode) }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "remediation.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "remediation.labels" . | nindent 4 }}
+spec:
+  # One replica: the cooldowns are in memory, and two replicas would each take the same snapshot.
+  replicas: 1
+  # The old pod stops before the new one starts, for the same reason; Alertmanager retries what it could not deliver.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "remediation.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "remediation.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "remediation.name" . }}
+      # The service reads the API, so it needs its projected token (rotated by the kubelet). It is listed in apiAccess
+      # of the observability network policies for that.
+      automountServiceAccountToken: true
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: remediation
+          image: {{ include "remediation.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: REMEDIATION_MODE
+              value: {{ .Values.mode | quote }}
+            - name: KILL_SWITCH_CONFIGMAP
+              value: {{ .Values.killSwitch | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            - name: PORT
+              value: {{ .Values.ports.webhook | quote }}
+            - name: OPS_PORT
+              value: {{ .Values.ports.ops | quote }}
+            {{- range $key, $value := .Values.settings }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          ports:
+            - name: webhook
+              containerPort: {{ .Values.ports.webhook }}
+            - name: ops
+              containerPort: {{ .Values.ports.ops }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ops
+            periodSeconds: 10
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ops
+            periodSeconds: 20
+            timeoutSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

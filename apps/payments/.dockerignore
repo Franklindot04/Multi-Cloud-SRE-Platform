@@ -1,6 +1,6 @@
 .git
 target
-.mvn
+.mvn/wrapper
 mvnw
 mvnw.cmd
 config

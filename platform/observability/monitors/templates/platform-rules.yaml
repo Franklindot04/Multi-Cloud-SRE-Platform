@@ -1,0 +1,104 @@
+{{- if .Values.platform.enabled }}
+{{- $url := .Values.slo.runbookUrl }}
+{{- $owned := join "|" .Values.platform.crashLoop.namespaces }}
+{{- $argocd := .Values.gitops.argocd.namespace }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: platform-rules
+    app.kubernetes.io/part-of: observability
+  annotations:
+    # The CRD comes from the kube-prometheus-stack Application, which may not have synced yet.
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  groups:
+    # Alerts for the machinery of the platform: containers that keep crashing, Argo CD not applying Git, and Alertmanager not
+    # delivering. All are tickets. None of them means that users are failing now; where users fail, the SLO alerts and
+    # ServiceTargetDown say so and page.
+    - name: platform
+      rules:
+        - alert: PodCrashLooping
+          # kube-state-metrics 2.20 (docs/metrics/workload/pod-metrics.md) sets the series to 1 while the container waits with the
+          # reason CrashLoopBackOff. Between two restarts the container runs and the reason goes away for a moment, so the 5-minute
+          # max keeps the alert from resetting its for duration on every restart. Only the namespaces the platform deploys into.
+          # A ticket, not a page: the workloads here have two replicas or a controller that tolerates a restart, and a crash that
+          # takes a service down also fires ServiceTargetDown, which pages.
+          expr: |
+            max by (namespace, pod, container) (
+              max_over_time(kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff", namespace=~"{{ $owned }}"}[5m])
+            ) >= 1
+          for: {{ .Values.platform.crashLoop.for }}
+          labels:
+            severity: ticket
+          annotations:
+            summary: "{{ `{{ $labels.namespace }}/{{ $labels.pod }}` }} is crash looping"
+            description: >-
+              The container {{ `{{ $labels.container }}` }} of {{ `{{ $labels.namespace }}/{{ $labels.pod }}` }} has been in CrashLoopBackOff
+              for {{ .Values.platform.crashLoop.for }}. It starts and exits again; the reason is in its previous log.
+            runbook_url: {{ $url }}#pod-crash-looping
+        - alert: ArgoCDSyncFailed
+          # argocd_app_sync_total (Argo CD v3.5.6, controller/metrics/metrics.go) counts finished syncs by phase; only Succeeded,
+          # Failed and Error are ever counted. A counter series that a failure creates starts at 1, which increase() cannot see, so
+          # the second half catches a series that did not exist a window ago. The alert holds for the window after a failure, also
+          # when a later sync succeeds; that is what a ticket about a failed sync should do.
+          expr: |
+            max by (namespace, name, project) (
+              increase(argocd_app_sync_total{namespace="{{ $argocd }}", phase=~"Failed|Error", dry_run="false"}[{{ .Values.platform.argocd.syncFailedWindow }}]) > 0
+              or
+              (
+                argocd_app_sync_total{namespace="{{ $argocd }}", phase=~"Failed|Error", dry_run="false"}
+                  unless argocd_app_sync_total{namespace="{{ $argocd }}", phase=~"Failed|Error", dry_run="false"} offset {{ .Values.platform.argocd.syncFailedWindow }}
+              )
+            )
+          for: {{ .Values.platform.argocd.syncFailed.for }}
+          labels:
+            severity: ticket
+          annotations:
+            summary: "Argo CD failed to sync {{ `{{ $labels.name }}` }}"
+            description: >-
+              A sync of the Application {{ `{{ $labels.name }}` }} (project {{ `{{ $labels.project }}` }}) ended Failed or Error in the
+              last {{ .Values.platform.argocd.syncFailedWindow }}. What is in Git is not what runs. The reason is the operation message
+              of the Application.
+            runbook_url: {{ $url }}#argo-cd-sync-failed
+        - alert: ArgoCDApplicationUnhealthy
+          # argocd_app_info has one series per Application with its sync_status (Synced, OutOfSync, Unknown) and health_status
+          # (Healthy, Progressing, Suspended, Degraded, Missing, Unknown). Every Application here syncs automatically, so one that
+          # stays OutOfSync is not being applied, and one that stays Degraded is broken. Aggregated without the status labels so that a
+          # move from OutOfSync to Degraded does not restart the for duration. The canary of the gateway takes about ten minutes and
+          # is Progressing, not Degraded; an aborted rollout is Degraded and also fires RolloutAborted.
+          expr: |
+            max by (namespace, name, project) (
+              argocd_app_info{namespace="{{ $argocd }}", sync_status="OutOfSync"}
+                or argocd_app_info{namespace="{{ $argocd }}", health_status="Degraded"}
+            )
+          for: {{ .Values.platform.argocd.unhealthy.for }}
+          labels:
+            severity: ticket
+          annotations:
+            summary: "{{ `{{ $labels.name }}` }} has been OutOfSync or Degraded for {{ .Values.platform.argocd.unhealthy.for }}"
+            description: >-
+              The Application {{ `{{ $labels.name }}` }} (project {{ `{{ $labels.project }}` }}) has been OutOfSync or Degraded for
+              {{ .Values.platform.argocd.unhealthy.for }}, although it syncs automatically. Read its sync and health status in Argo CD.
+            runbook_url: {{ $url }}#argo-cd-application-unhealthy
+        - alert: AlertmanagerNotificationsFailing
+          # alertmanager_notifications_failed_total counts failed deliveries by integration (the kube-prometheus-stack chart's own
+          # AlertmanagerFailedToSendAlerts uses it; its default rules are off here). A ticket, because a page would go through the same
+          # Alertmanager: this alert can only be seen when the failing integration is not the one that carries it, and not at all when
+          # Alertmanager itself is down. See the known limit in the runbook section.
+          expr: |
+            sum by (namespace, integration) (
+              rate(alertmanager_notifications_failed_total{namespace="{{ .Values.namespace }}"}[15m])
+            ) > 0
+          for: {{ .Values.platform.alertmanager.for }}
+          labels:
+            severity: ticket
+          annotations:
+            summary: "Alertmanager is failing to send notifications to {{ `{{ $labels.integration }}` }}"
+            description: >-
+              Alertmanager has failed deliveries to the {{ `{{ $labels.integration }}` }} integration for {{ .Values.platform.alertmanager.for }}.
+              Alerts routed there are not arriving. Its log names the receiver and the error.
+            runbook_url: {{ $url }}#alertmanager-notifications-failing
+{{- end }}

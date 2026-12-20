@@ -1,6 +1,6 @@
 ---
 # Network policies for the observability namespace: Prometheus Operator, Prometheus, Alertmanager, Grafana,
-# kube-state-metrics, the OpenTelemetry Collector, Loki, Alloy and Tempo.
+# kube-state-metrics, the OpenTelemetry Collector, Loki, Alloy, Tempo and the remediation service.
 
 # Turn the policies off (nothing is rendered, and Argo CD prunes what it created). The way back if a policy blocks something that
 # must work; see docs/runbooks/network-policies.md.
@@ -52,11 +52,14 @@ pods:
     app.kubernetes.io/name: alloy
   tempo:
     app.kubernetes.io/name: tempo
+  # Only on clusters labelled platform.example/remediation=true; elsewhere its rules select no pod.
+  remediation:
+    app.kubernetes.io/name: remediation
 
 # Pods that call the Kubernetes API and so get TCP 443 to the Service range, each on its own and not the whole namespace:
 # the Prometheus Operator, Prometheus (service discovery, and the API server itself is scraped), kube-state-metrics, the
-# Grafana sidecars (they watch ConfigMaps), Alloy (it reads pod logs through the API) and the Job that makes the Grafana
-# admin Secret.
+# Grafana sidecars (they watch ConfigMaps), Alloy (it reads pod logs through the API), the Job that makes the Grafana
+# admin Secret, and the remediation service (it reads object state for its snapshots).
 apiAccess:
   - name: prometheus-operator
     matchLabels:
@@ -79,6 +82,9 @@ apiAccess:
   - name: secrets-job
     matchLabels:
       batch.kubernetes.io/job-name: observability-secrets-generator
+  - name: remediation
+    matchLabels:
+      app.kubernetes.io/name: remediation
 
 # Traffic inside the namespace. Each entry allows the pod "from" to open connections to the pod "to" on the ports, and
 # renders both halves: an egress policy on "from" and an ingress policy on "to". "service: true" marks a connection that goes
@@ -95,6 +101,7 @@ flows:
   - {from: prometheus, to: alloy, ports: [12345]}
   - {from: prometheus, to: tempo, ports: [3200]}
   - {from: prometheus, to: collector, ports: [8888, 8889]}
+  - {from: prometheus, to: remediation, ports: [8081]}
   # ... the operator checks the Prometheus and Alertmanager it runs (by pod address, or through their Services; both are
   # allowed because it is not certain which the operator uses) ...
   - {from: operator, to: prometheus, ports: [9090, 8080], service: true}
@@ -107,6 +114,9 @@ flows:
   # ... and the telemetry pipelines push through the Services: logs to Loki, traces to Tempo.
   - {from: alloy, to: loki, ports: [3100], service: true}
   - {from: collector, to: tempo, ports: [4317], service: true}
+  # Alertmanager posts the assist alerts to the remediation service through its Service, on the webhook port only. This is
+  # Alertmanager's only egress besides DNS. The remediation service has no egress here: it reaches only DNS and the API.
+  - {from: alertmanager, to: remediation, ports: [8080], service: true}
 
 # Where the sample services run: they send traces to the Collector, and Prometheus scrapes their metrics ports.
 services:
@@ -153,6 +163,14 @@ argoRollouts:
     app.kubernetes.io/name: argo-rollouts
   metricsPort: 8090
   prometheusPort: 9090
+
+# Argo CD (platform/argocd/install): Prometheus scrapes the metrics port of the application controller, by pod address (a PodMonitor of the
+# monitors chart). The Argo CD chart's own policy for the controller already admits that port from any namespace.
+argocd:
+  namespace: argocd
+  podLabels:
+    app.kubernetes.io/name: argocd-application-controller
+  metricsPort: 8082
 
 # CoreDNS exposes metrics on this port; Prometheus scrapes it through the Service the stack creates in kube-system.
 coredns:

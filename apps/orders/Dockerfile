@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 
 # Build stage: install the hash-pinned dependencies into a virtual environment.
-# Base image digests are pinned in a later change (see apps/README.md).
-FROM python:3.14.9-slim-trixie AS build
+# Base images are pinned by version tag, not by digest (see apps/README.md).
+FROM python:3.14.11-slim-trixie AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
 # The venv is created without pip. The pip of this stage installs into it from outside, so the final image
 # gets the dependencies and no installer (pip carries its own copies of other libraries, which show up in
@@ -16,7 +16,7 @@ RUN pip --python /opt/venv/bin/python install --require-hashes -r /tmp/requireme
 # interpreter. It runs as the non-root user 10001 and works with a read-only root filesystem
 # (bytecode writing is off and nothing is written to disk). There is no HEALTHCHECK:
 # Kubernetes uses /healthz and /readyz.
-FROM python:3.14.9-slim-trixie
+FROM python:3.14.11-slim-trixie
 ENV PATH=/opt/venv/bin:$PATH PYTHONPATH=/app/src PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN groupadd --gid 10001 app \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin app

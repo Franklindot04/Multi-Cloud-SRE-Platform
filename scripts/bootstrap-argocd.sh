@@ -66,6 +66,13 @@ Options:
                            set). Off by default. Requests 50m CPU and 64Mi of memory (one replica; values-ha.yaml has
                            two). The network policies need the Service range from the cluster Secret: see
                            platform/delivery/argo-rollouts/README.md and deploy/helm/README.md
+  --enable-remediation     label the cluster so the remediation service is deployed to the observability namespace and
+                           Alertmanager sends it the assist alerts of docs/remediation/catalogue.md; needs
+                           --enable-observability. It reads object state through the Kubernetes API (get and list only,
+                           no Secret, no log) and writes each snapshot to its standard output, which Alloy ships to
+                           Loki; it changes nothing in the cluster. Starts in dry-run mode. Requests 10m CPU and 32Mi of
+                           memory. Its image digest must be pinned in deploy/helm/values/images.yaml first, or the pod
+                           cannot pull (the script warns): see apps/remediation/README.md and docs/runbooks/remediation.md
   --enable-apps            label the cluster so the sample services (gateway, orders, payments, notifier) are
                            deployed from deploy/helm; off by default. Images must be published first: see
                            docs/runbooks/service-deployment.md
@@ -92,6 +99,7 @@ ENABLE_OBSERVABILITY=0
 ENABLE_POLICY=0
 ENABLE_EXTERNAL_SECRETS=0
 ENABLE_PROGRESSIVE_DELIVERY=0
+ENABLE_REMEDIATION=0
 ENABLE_APPS=0
 APPS_PROFILE="memory"
 DATA_PROFILE="standard"
@@ -156,6 +164,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --enable-policy)
       ENABLE_POLICY=1
+      shift
+      ;;
+    --enable-remediation)
+      ENABLE_REMEDIATION=1
       shift
       ;;
     --enable-apps)
@@ -231,6 +243,9 @@ if [ "$ENABLE_APPS" -eq 0 ] && [ "$APPS_PROFILE" != "memory" ]; then
 fi
 if [ "$APPS_PROFILE" = "data" ] && [ "$ENABLE_DATA" -eq 0 ]; then
   die "--apps-profile data needs --enable-data (this script sets every label on each run, so the data layer would be switched off otherwise)"
+fi
+if [ "$ENABLE_REMEDIATION" -eq 1 ] && [ "$ENABLE_OBSERVABILITY" -eq 0 ]; then
+  die "--enable-remediation needs --enable-observability (Alertmanager sends it the alerts, and Loki keeps what it records)"
 fi
 if [ "$ENABLE_EXTERNAL_DNS" -eq 1 ] && [ -z "$DNS_DOMAIN" ]; then
   die "--enable-external-dns needs --dns-domain"
@@ -405,6 +420,7 @@ build_cluster_secret() {
     --arg policy "$(bool_word "$ENABLE_POLICY")" \
     --arg external_secrets "$(bool_word "$ENABLE_EXTERNAL_SECRETS")" \
     --arg progressive_delivery "$(bool_word "$ENABLE_PROGRESSIVE_DELIVERY")" \
+    --arg remediation "$(bool_word "$ENABLE_REMEDIATION")" \
     --arg eso_role "$EXTERNAL_SECRETS_ROLE_ARN" \
     --arg secrets_prefix "$SECRETS_PREFIX" \
     --arg apps "$(bool_word "$ENABLE_APPS")" \
@@ -439,6 +455,7 @@ build_cluster_secret() {
           "platform.example/policy": $policy,
           "platform.example/external-secrets": $external_secrets,
           "platform.example/progressive-delivery": $progressive_delivery,
+          "platform.example/remediation": $remediation,
           "platform.example/apps": $apps,
           "platform.example/apps-profile": $apps_profile
         },
@@ -482,6 +499,15 @@ if [ "$ENABLE_EXTERNAL_SECRETS" -eq 1 ]; then
 fi
 if [ "$ENABLE_OBSERVABILITY" -eq 1 ]; then
   info "observability enabled: Prometheus, Alertmanager, Grafana, Loki and Tempo keep their data in emptyDir (lost when a pod is rescheduled), there is no ingress, alerts are recorded in Alertmanager and sent nowhere, and the stack requests about 0.5 vCPU and 1.5 GiB of memory (515m and 1560Mi); see platform/observability/README.md"
+fi
+if [ "$ENABLE_REMEDIATION" -eq 1 ]; then
+  info "remediation enabled: the remediation service (one replica, requests 10m CPU and 32Mi of memory, mode dry-run) in the observability namespace, and an Alertmanager route that sends it the assist alerts as well as to their usual receivers; it reads with get and list only and records into Loki through its standard output; stop it with the ConfigMap remediation-stop; see docs/runbooks/remediation.md"
+  # The image is pulled by digest once a release has pinned it; before that the pod cannot start (the same as the services
+  # before their first release). The file can be overridden for the tests.
+  images_file="${IMAGES_FILE:-deploy/helm/values/images.yaml}"
+  if ! grep -Eq '^[[:space:]]+remediation:[[:space:]]+"?sha256:[0-9a-f]{64}"?[[:space:]]*$' "$images_file" 2> /dev/null; then
+    warn "no remediation digest in $images_file yet: the pod cannot pull its image until a release pins it (apps/remediation/README.md); Alertmanager retries the webhook and its other routes are not affected"
+  fi
 fi
 if [ "$ENABLE_APPS" -eq 1 ]; then
   info "services enabled (profile: $APPS_PROFILE): the images in deploy/helm/values/images.yaml must exist in the registry; an enabled ingress creates a billed load balancer"

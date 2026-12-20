@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Decides which sample services a change affects, for the CI workflows.
+# Decides which services a change affects, for the CI workflows: the four sample services and the remediation service.
 #
 #   some-command-that-lists-changed-files | scripts/changed-services.sh [--all-on PATH]... [--all]
 #
 # Reads changed file paths (one per line) on standard input and prints, in GitHub Actions output format:
 #
-#   services=["gateway","orders"]   JSON array, in the fixed order gateway, orders, payments, notifier
+#   services=["gateway","orders"]   JSON array, in the fixed order gateway, orders, payments, notifier, remediation
 #   any=true|false                  whether any service is affected
 #
 # A file under apps/<service>/ affects that service. A file that matches an --all-on PATH affects every
@@ -14,7 +14,7 @@
 # runs a command taken from its input.
 set -euo pipefail
 
-SERVICES="gateway orders payments notifier"
+SERVICES="gateway orders payments notifier remediation"
 ALL=0
 ALL_ON=""
 

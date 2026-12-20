@@ -77,6 +77,11 @@ The observability charts (platform/observability) add checks on the rendered out
                       PostgresInstancesNotReady, each a ticket (never a page) that waits at least 15, 30, 10 and 10 minutes, with a
                       summary, a description and a runbook_url whose anchor is a heading of ALERTS_MD, and with an expression that
                       uses only the metrics kube-state-metrics 2.20 documents for them
+  platform-rules LABEL ALERTS_MD
+                      the PrometheusRule "platform" has the four alerts PodCrashLooping, ArgoCDSyncFailed, ArgoCDApplicationUnhealthy and
+                      AlertmanagerNotificationsFailing, each a ticket that waits at least 15, 5, 30 and 15 minutes, with a summary, a description
+                      and a runbook_url to its heading of ALERTS_MD, on its own metrics and a namespace; with the Argo CD alerts, one PodMonitor
+                      scrapes the port metrics of the application controller in argocd
   external-secrets LABEL APPSET
                       the External Secrets Operator install is safe and small: the controller, the webhook and the certificate
                       controller are the only workloads, each container has requests and limits, together under 200m CPU and 300Mi of
@@ -125,7 +130,20 @@ The observability charts (platform/observability) add checks on the rendered out
                       receiver ticket (everything else to default), groups by alertname, slo and service, has the two
                       inhibitions (a page alert hides the ticket alerts of the same slo and service; ServiceTargetDown
                       hides the burn-rate alerts of the same service), and its receivers are empty: no URL, token or
-                      password is rendered anywhere in the configuration
+                      password is rendered anywhere in the configuration. The one exception is the receiver remediation
+                      (docs/adr/0030-automated-remediation.md): exactly one webhook to the remediation Service in
+                      observability, with no credentials, sending resolved notifications; its route must be the first,
+                      with continue: true and group_by "...", and match by name exactly the assist alerts of
+                      docs/remediation/catalogue.md; no other route may continue
+  alertmanager-remediation LABEL BASE_RENDER
+                      the alertmanager check on the render with values-remediation-true.yaml (stdin), which must have the
+                      remediation receiver and route, and the same configuration as BASE_RENDER (the render without the
+                      file) once they are taken out
+  remediation-rbac LABEL ADR
+                      the RBAC the remediation chart renders (stdin) is the RBAC block of ADR exactly: the same
+                      ServiceAccount, the same ClusterRole and Role rules (every API group, resource, verb and resource
+                      name), the same bindings, no other role or binding, and the Deployment uses that ServiceAccount.
+                      Any extra or missing verb or resource is named
   grafana-datasources LABEL
                       the data sources Grafana provisions (the ConfigMap with the label grafana_datasource) are the
                       Prometheus, Alertmanager, Loki and Tempo ones with unique uids; the Loki derived field links to Tempo by uid and
@@ -600,6 +618,175 @@ AM_REQUIRED_INHIBITIONS = (
 AM_SECRET_WORDS = re.compile(r"(?i)(url|token|password|secret|key|webhook|api_|routing_key|auth|smtp|http_config|_configs)")
 
 
+AM_REMEDIATION_RECEIVER = "remediation"
+AM_REMEDIATION_URL = "http://remediation.observability.svc.cluster.local:8080/v1/alerts"
+AM_REMEDIATION_WEBHOOK_KEYS = {"url", "send_resolved", "max_alerts", "timeout"}
+CATALOGUE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "remediation", "catalogue.md")
+
+
+def catalogue_verdicts(path=CATALOGUE):
+    """{alert: verdict} from the summary table of docs/remediation/catalogue.md."""
+    verdicts = {}
+    for line in open(path, encoding="utf-8"):
+        m = re.match(r"^\| `([A-Za-z]+)` \| [a-z]+ \| (automate|assist|never) \|", line)
+        if m:
+            verdicts[m.group(1)] = m.group(2)
+    return verdicts
+
+
+def remediation_receiver_problems(receiver):
+    """The remediation receiver: one webhook to the service inside the cluster, no credentials, nothing else."""
+    problems = []
+    extra = set(receiver) - {"name", "webhook_configs"}
+    if extra:
+        problems.append("the receiver remediation may only have webhook_configs (it also has {})".format(", ".join(sorted(extra))))
+    hooks = receiver.get("webhook_configs") or []
+    if len(hooks) != 1:
+        return problems + ["the receiver remediation must have exactly one webhook (it has {})".format(len(hooks))]
+    hook = hooks[0] or {}
+    extra = set(hook) - AM_REMEDIATION_WEBHOOK_KEYS
+    if extra:
+        problems.append("the remediation webhook may only set {} (it also sets {}); no credentials, no url_file".format(
+            ", ".join(sorted(AM_REMEDIATION_WEBHOOK_KEYS)), ", ".join(sorted(extra))))
+    if hook.get("url") != AM_REMEDIATION_URL:
+        problems.append("the remediation webhook must post to {} (it posts to {})".format(AM_REMEDIATION_URL, hook.get("url")))
+    if hook.get("send_resolved") is not True:
+        problems.append("the remediation webhook must send resolved notifications (send_resolved: true)")
+    return problems
+
+
+def remediation_route_problems(child, verdicts=None):
+    """The route to the remediation service: continue, every alert on its own, and a matcher that lists exactly the assist
+    alerts of the catalogue by name."""
+    problems = []
+    verdicts = verdicts if verdicts is not None else catalogue_verdicts()
+    assist = sorted(a for a, v in verdicts.items() if v == "assist")
+    if child.get("continue") is not True:
+        problems.append("the remediation route must have continue: true, or the page and ticket routes stop seeing its alerts")
+    if child.get("group_by") != ["..."]:
+        problems.append("the remediation route must group by \"...\" so every alert is its own notification (it groups by {})".format(child.get("group_by")))
+    if child.get("routes"):
+        problems.append("the remediation route has routes of its own")
+    matchers = child.get("matchers") or []
+    m = re.fullmatch(r'alertname =~ "([^"]+)"', matchers[0]) if len(matchers) == 1 else None
+    if not m:
+        return problems + ["the remediation route must have exactly one matcher, alertname =~ \"...\" (it has {})".format(matchers)]
+    pattern = m.group(1)
+    if re.search(r"[.*+?\[\]{}\\^$]", pattern):
+        problems.append("the remediation matcher must list alert names, not a pattern that could match others ({})".format(pattern))
+    matched = sorted(a for a in verdicts if re.fullmatch(pattern, a))
+    missing = sorted(set(assist) - set(matched))
+    extra = sorted(set(matched) - set(assist))
+    if missing:
+        problems.append("the remediation route misses assist alerts of the catalogue: {}".format(", ".join(missing)))
+    if extra:
+        problems.append("the remediation route matches alerts that are not assist in the catalogue: {}".format(", ".join(extra)))
+    return problems
+
+
+def alertmanager_config(docs):
+    """The configuration from the Secret alertmanager-<name> of the rendered Alertmanager, or None."""
+    names = [(d.get("metadata") or {}).get("name") for d in docs if d.get("kind") == "Alertmanager"]
+    for d in docs:
+        if d.get("kind") == "Secret" and names and (d.get("metadata") or {}).get("name") == "alertmanager-" + str(names[0]):
+            raw = (d.get("data") or {}).get("alertmanager.yaml")
+            text = base64.b64decode(raw).decode("utf-8") if raw else (d.get("stringData") or {}).get("alertmanager.yaml")
+            return yaml.safe_load(text) if text else None
+    return None
+
+
+RBAC_KINDS = ("ServiceAccount", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding")
+
+
+def adr_rbac(adr_path):
+    """The objects of the first yaml block under the heading "### The RBAC" of the ADR."""
+    text = open(adr_path, encoding="utf-8").read()
+    m = re.search(r"^### The RBAC\n(.*?)^```yaml\n(.*?)^```", text, re.S | re.M)
+    if not m:
+        return None
+    return [d for d in yaml.safe_load_all(m.group(2)) if d]
+
+
+def rbac_grants(doc):
+    """(apiGroup, resource, resourceName or *, verb) for every combination a ClusterRole or Role rule grants."""
+    out = set()
+    for rule in doc.get("rules") or []:
+        for group in rule.get("apiGroups") or [None]:
+            for resource in rule.get("resources") or [None]:
+                for name in rule.get("resourceNames") or ["*"]:
+                    for verb in rule.get("verbs") or [None]:
+                        out.add((group, resource, name, verb))
+    return out
+
+
+def check_remediation_rbac(docs, label, adr_path):
+    problems = []
+
+    def fail(message):
+        problems.append("{}: {}".format(label, message))
+
+    want = adr_rbac(adr_path)
+    if not want:
+        return ["{}: no RBAC yaml block under \"### The RBAC\" in {}".format(label, adr_path)]
+
+    def key(d):
+        return (d.get("kind"), (d.get("metadata") or {}).get("name"), (d.get("metadata") or {}).get("namespace"))
+
+    rendered = {key(d): d for d in docs if d.get("kind") in RBAC_KINDS}
+    expected = {key(d): d for d in want if d.get("kind") in RBAC_KINDS}
+    for k in sorted(set(rendered) - set(expected), key=str):
+        fail("renders {} {} (namespace {}), which the ADR does not have".format(*k))
+    for k in sorted(set(expected) - set(rendered), key=str):
+        fail("does not render {} {} (namespace {}) of the ADR".format(*k))
+    for k in sorted(set(rendered) & set(expected), key=str):
+        got, exp = rendered[k], expected[k]
+        if k[0] in ("ClusterRole", "Role"):
+            g, e = rbac_grants(got), rbac_grants(exp)
+            for group, resource, name, verb in sorted(g - e, key=str):
+                fail("{} {} grants the verb {} on {}{}{}, which the ADR does not".format(k[0], k[1], verb, resource,
+                     " in the API group " + group if group else " (core API group)", "" if name == "*" else " named " + name))
+            for group, resource, name, verb in sorted(e - g, key=str):
+                fail("{} {} lacks the verb {} on {}{}{} that the ADR grants".format(k[0], k[1], verb, resource,
+                     " in the API group " + group if group else " (core API group)", "" if name == "*" else " named " + name))
+            if any(r.get("nonResourceURLs") for r in got.get("rules") or []):
+                fail("{} {} grants non-resource URLs".format(k[0], k[1]))
+            if got.get("aggregationRule"):
+                fail("{} {} has an aggregation rule".format(k[0], k[1]))
+        elif k[0] in ("ClusterRoleBinding", "RoleBinding"):
+            if got.get("roleRef") != exp.get("roleRef"):
+                fail("{} {} refers to {} (the ADR: {})".format(k[0], k[1], got.get("roleRef"), exp.get("roleRef")))
+            if got.get("subjects") != exp.get("subjects"):
+                fail("{} {} binds {} (the ADR: {})".format(k[0], k[1], got.get("subjects"), exp.get("subjects")))
+    accounts = {(d.get("metadata") or {}).get("name") for d in want if d.get("kind") == "ServiceAccount"}
+    for d in docs:
+        if d.get("kind") == "Deployment":
+            spec = ((d.get("spec") or {}).get("template") or {}).get("spec") or {}
+            if spec.get("serviceAccountName") not in accounts:
+                fail("{} runs as {}, not the ADR's service account".format(name_of(d), spec.get("serviceAccountName")))
+    return problems
+
+
+def check_alertmanager_remediation(docs, label, base_file):
+    """The render with values-remediation-true.yaml (stdin) against the render without it (base_file): the same
+    configuration plus the remediation receiver and its route first, and nothing else changed."""
+    problems = check_alertmanager(docs, label)
+    config = alertmanager_config(docs)
+    base = alertmanager_config([d for d in yaml.safe_load_all(open(base_file, encoding="utf-8")) if isinstance(d, dict) and d.get("kind")])
+    if config is None or base is None:
+        return problems + ["{}: no Alertmanager configuration to compare".format(label)]
+    receivers = [r for r in config.get("receivers") or [] if r.get("name") != AM_REMEDIATION_RECEIVER]
+    if len(receivers) == len(config.get("receivers") or []):
+        problems.append("{}: the receiver remediation is not there".format(label))
+    routes = list((config.get("route") or {}).get("routes") or [])
+    if not routes or routes[0].get("receiver") != AM_REMEDIATION_RECEIVER:
+        return problems + ["{}: the first route does not send to the receiver remediation".format(label)]
+    stripped = dict(config, receivers=receivers, route=dict(config["route"], routes=routes[1:]))
+    for key in sorted(set(stripped) | set(base)):
+        if stripped.get(key) != base.get(key):
+            problems.append("{}: without the remediation route and receiver, {} differs from the render without values-remediation-true.yaml".format(label, key))
+    return problems
+
+
 def check_alertmanager(docs, label):
     problems = []
 
@@ -651,9 +838,15 @@ def check_alertmanager(docs, label):
         if needed not in receivers:
             fail("the configuration has no receiver {}".format(needed))
     for rname, receiver in receivers.items():
+        if rname == AM_REMEDIATION_RECEIVER:
+            problems.extend("{}: {}".format(label, p) for p in remediation_receiver_problems(receiver))
+            continue
         extra = set(receiver) - {"name"}
         if extra:
             fail("the receiver {} is not empty (it has {}); a real receiver is added through a Secret, not in this file".format(rname, ", ".join(sorted(extra))))
+    unknown = set(receivers) - {"default", "page", "ticket", AM_REMEDIATION_RECEIVER}
+    if unknown:
+        fail("receivers other than default, page, ticket and remediation: {}".format(", ".join(sorted(str(u) for u in unknown))))
     if AM_SECRET_WORDS.search(yaml.safe_dump(config.get("global") or {})):
         fail("the global section holds something that looks like a URL, token or password")
 
@@ -665,8 +858,21 @@ def check_alertmanager(docs, label):
     for key in ("group_wait", "group_interval", "repeat_interval"):
         if not route.get(key):
             fail("the root route needs {}".format(key))
+    children = list(route.get("routes") or [])
+    to_remediation = [i for i, c in enumerate(children) if c.get("receiver") == AM_REMEDIATION_RECEIVER]
+    if to_remediation or AM_REMEDIATION_RECEIVER in receivers:
+        if AM_REMEDIATION_RECEIVER not in receivers:
+            fail("a route sends to the receiver remediation, which is not defined")
+        if to_remediation != [0]:
+            fail("exactly one route may send to the receiver remediation, and it must be the first (found at {})".format(to_remediation or "none"))
+        else:
+            problems.extend("{}: {}".format(label, p) for p in remediation_route_problems(children[0]))
+            children = children[1:]
+    for i, child in enumerate(children):
+        if child.get("continue"):
+            fail("only the remediation route may have continue: true (route {} with receiver {} has it)".format(i, child.get("receiver")))
     by_severity = {}
-    for child in route.get("routes") or []:
+    for child in children:
         for m in child.get("matchers") or []:
             mm = re.fullmatch(r'severity = "(\w+)"', m)
             if mm:
@@ -776,6 +982,8 @@ def check_grafana_datasources(docs, label):
 
 
 ALLOY_NAMESPACES = ["data", "shop"]
+ALLOY_REMEDIATION_NAMESPACE = "observability"
+ALLOY_REMEDIATION_SELECTOR = "app.kubernetes.io/name=remediation"
 
 
 def check_alloy(docs, label):
@@ -799,9 +1007,23 @@ def check_alloy(docs, label):
             fail("{} would turn parts of a log line into labels; use stage.structured_metadata".format(banned))
     if "stage.structured_metadata" not in text:
         fail("the level must be stored with stage.structured_metadata")
+    # Each discovery block on its own: shop and data in full, and observability only in a block that selects the
+    # remediation pod by label (its log lines are its records), so no other pod of that namespace is read.
     found = []
-    for m in re.finditer(r"namespaces\s*\{\s*names\s*=\s*\[([^\]]*)\]", text):
-        found.extend(re.findall(r'"([^"]+)"', m.group(1)))
+    headers = list(re.finditer(r'(?m)^\s*([a-z_]+(?:\.[a-z_]+)+)\s+"[^"]*"\s*\{', text))
+    for i, h in enumerate(headers):
+        if h.group(1) != "discovery.kubernetes":
+            continue
+        body = text[h.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)]
+        names = []
+        for m in re.finditer(r"namespaces\s*\{\s*names\s*=\s*\[([^\]]*)\]", body):
+            names.extend(re.findall(r'"([^"]+)"', m.group(1)))
+        if names == [ALLOY_REMEDIATION_NAMESPACE]:
+            selector = r'selectors\s*\{[^}]*label\s*=\s*"' + re.escape(ALLOY_REMEDIATION_SELECTOR) + '"'
+            if not re.search(selector, body):
+                fail("the {} namespace may only be read for the pod selected by {}".format(ALLOY_REMEDIATION_NAMESPACE, ALLOY_REMEDIATION_SELECTOR))
+            continue
+        found.extend(names)
     if sorted(found) != ALLOY_NAMESPACES:
         fail("the collected namespaces must be exactly {} (found {})".format(", ".join(ALLOY_NAMESPACES), ", ".join(sorted(found)) or "none"))
     for d in docs:
@@ -1676,6 +1898,74 @@ def check_delivery_rules(docs, label, runbook_md):
     return problems
 
 
+PLATFORM_ALERTS = {
+    # name: (minimum for in minutes, the anchor in the alerts runbook, metrics the expression may use)
+    "PodCrashLooping": (15, "pod-crash-looping", {"kube_pod_container_status_waiting_reason"}),
+    "ArgoCDSyncFailed": (5, "argo-cd-sync-failed", {"argocd_app_sync_total"}),
+    "ArgoCDApplicationUnhealthy": (30, "argo-cd-application-unhealthy", {"argocd_app_info"}),
+    "AlertmanagerNotificationsFailing": (15, "alertmanager-notifications-failing", {"alertmanager_notifications_failed_total"}),
+}
+
+
+def check_platform_rules(docs, label, alerts_md):
+    """The PrometheusRule "platform" (monitors chart): the alerts are the ones in PLATFORM_ALERTS, each a ticket that waits at least its
+    minimum, with a summary, a description and a runbook_url to its heading of the alerts runbook, on its metrics and a namespace. The
+    Argo CD alerts need the PodMonitor that scrapes the application controller, so it must be rendered with them."""
+    problems = []
+    rules_docs = [d for d in docs if d.get("kind") == "PrometheusRule" and (d.get("metadata") or {}).get("name") == "platform"]
+    if len(rules_docs) != 1:
+        return ["{}: expected exactly one PrometheusRule named platform, found {}".format(label, len(rules_docs))]
+    rules = [r for g in rules_docs[0]["spec"].get("groups") or [] for r in g.get("rules") or []]
+    anchors = set()
+    for line in open(alerts_md, encoding="utf-8"):
+        if line.startswith("### "):
+            anchors.add(re.sub(r"[^a-z0-9 -]", "", line[4:].strip().lower()).replace(" ", "-"))
+    by_name = {r.get("alert"): r for r in rules}
+    for name, (minimum, anchor, metrics) in PLATFORM_ALERTS.items():
+        r = by_name.get(name)
+        if r is None:
+            problems.append("{}: the alert {} is missing".format(label, name))
+            continue
+        if (r.get("labels") or {}).get("severity") != "ticket":
+            problems.append("{}: {} must have severity ticket".format(label, name))
+        waited = _minutes(r.get("for"))
+        if waited is None or waited < minimum:
+            problems.append("{}: {} waits {} and must wait at least {}m".format(label, name, r.get("for"), minimum))
+        ann = r.get("annotations") or {}
+        for key in ("summary", "description", "runbook_url"):
+            if not ann.get(key):
+                problems.append("{}: {} has no {}".format(label, name, key))
+        m = re.match(r"^https://\S+/docs/runbooks/alerts\.md#([a-z0-9-]+)$", str(ann.get("runbook_url", "")))
+        if not m:
+            problems.append("{}: the runbook_url of {} is not a link to docs/runbooks/alerts.md with an anchor".format(label, name))
+        elif m.group(1) != anchor:
+            problems.append("{}: the runbook_url of {} points at #{}, and should point at #{}".format(label, name, m.group(1), anchor))
+        elif anchor not in anchors:
+            problems.append("{}: the runbook_url of {} points at #{}, which is not a heading of the alerts runbook".format(label, name, anchor))
+        expr = r.get("expr", "")
+        used = set(re.findall(r"\b((?:kube|argocd|alertmanager)_[a-z_]+)\{", expr))
+        if used != metrics:
+            problems.append("{}: {} uses the metrics {} and should use {}".format(label, name, sorted(used), sorted(metrics)))
+        if not re.search(r'namespace=~?"', expr):
+            problems.append("{}: {} does not select a namespace".format(label, name))
+    for name in by_name:
+        if name not in PLATFORM_ALERTS:
+            problems.append("{}: the alert {} is not one the check knows".format(label, name))
+    if any(n.startswith("ArgoCD") for n in by_name):
+        monitors = [d for d in docs if d.get("kind") == "PodMonitor"
+                    and ((d.get("spec") or {}).get("selector") or {}).get("matchLabels", {}).get("app.kubernetes.io/name") == "argocd-application-controller"]
+        if len(monitors) != 1:
+            problems.append("{}: the Argo CD alerts need one PodMonitor for the application controller, found {}".format(label, len(monitors)))
+        else:
+            spec = monitors[0]["spec"]
+            if (spec.get("namespaceSelector") or {}).get("matchNames") != ["argocd"]:
+                problems.append("{}: the Argo CD PodMonitor must select the argocd namespace only".format(label))
+            ports = [e.get("port") for e in spec.get("podMetricsEndpoints") or []]
+            if ports != ["metrics"]:
+                problems.append("{}: the Argo CD PodMonitor must scrape the port metrics, not {}".format(label, ports))
+    return problems
+
+
 def table_waves(readme):
     """{ApplicationSet name: wave} from the README table of '| wave | `name`, `name` ... |' rows."""
     waves = {}
@@ -1746,6 +2036,10 @@ def check_waves(apps_dir, readme):
         ("observability-network-policies", "delivery-argo-rollouts"),
         ("delivery-argo-rollouts", "delivery-network-policies"),
         ("delivery-argo-rollouts", "apps-notifier"),
+        # The remediation service comes after the stack whose Alertmanager feeds it and whose CRDs its ServiceMonitor needs, and after the
+        # network policies of its namespace, which already hold its rules.
+        ("observability-stack", "observability-remediation"),
+        ("observability-network-policies", "observability-remediation"),
     ]
     for first, second in before:
         a, b = wave(first), wave(second)
@@ -2783,6 +3077,8 @@ def main(argv):
         problems = check_priority_classes(load_stdin(), argv[2])
     elif len(argv) == 4 and argv[1] == "delivery-rules":
         problems = check_delivery_rules(load_stdin(), argv[2], argv[3])
+    elif len(argv) == 4 and argv[1] == "platform-rules":
+        problems = check_platform_rules(load_stdin(), argv[2], argv[3])
     elif len(argv) == 4 and argv[1] == "scaling-rules":
         problems = check_scaling_rules(load_stdin(), argv[2], argv[3])
     elif len(argv) == 4 and argv[1] == "postgres-ha":
@@ -2807,6 +3103,10 @@ def main(argv):
         problems = check_crds(load_stdin(), argv[2], argv[3])
     elif len(argv) == 5 and argv[1] == "project-fit":
         problems = check_project_fit(load_stdin(), argv[2], argv[3], argv[4])
+    elif len(argv) == 4 and argv[1] == "alertmanager-remediation":
+        problems = check_alertmanager_remediation(load_stdin(), argv[2], argv[3])
+    elif len(argv) == 4 and argv[1] == "remediation-rbac":
+        problems = check_remediation_rbac(load_stdin(), argv[2], argv[3])
     elif len(argv) == 4 and argv[1] == "waves":
         problems = check_waves(argv[2], argv[3])
     elif len(argv) == 3 and argv[1] == "loki-queries":

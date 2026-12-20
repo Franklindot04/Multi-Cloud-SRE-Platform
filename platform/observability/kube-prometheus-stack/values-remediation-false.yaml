@@ -1,0 +1,4 @@
+---
+# Chosen by the observability-stack ApplicationSet for a cluster without the label platform.example/remediation=true: no change
+# to values.yaml, so Alertmanager has no route to the remediation service. See values-remediation-true.yaml.
+{}

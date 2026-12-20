@@ -1,0 +1,22 @@
+{
+  "version": "4",
+  "groupKey": "{}/{alertname=~\"^(?:SLOBurnRate(PageFast|PageSlow|TicketFast|TicketSlow)|ServiceTargetDown)$\"}:{alertname=\"ServiceTargetDown\", instance=\"192.0.2.31:8080\", job=\"orders\", namespace=\"shop\", pod=\"orders-7d9c6b5f4-x2x9q\", service=\"orders\", severity=\"page\"}",
+  "truncatedAlerts": 0,
+  "status": "firing",
+  "receiver": "remediation",
+  "groupLabels": {"alertname": "ServiceTargetDown", "instance": "192.0.2.31:8080", "job": "orders", "namespace": "shop", "pod": "orders-7d9c6b5f4-x2x9q", "service": "orders", "severity": "page"},
+  "commonLabels": {"alertname": "ServiceTargetDown", "instance": "192.0.2.31:8080", "job": "orders", "namespace": "shop", "pod": "orders-7d9c6b5f4-x2x9q", "service": "orders", "severity": "page"},
+  "commonAnnotations": {"summary": "orders cannot be scraped", "runbook_url": "https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#service-target-down"},
+  "externalURL": "http://kube-prometheus-stack-alertmanager.observability:9093",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {"alertname": "ServiceTargetDown", "instance": "192.0.2.31:8080", "job": "orders", "namespace": "shop", "pod": "orders-7d9c6b5f4-x2x9q", "service": "orders", "severity": "page"},
+      "annotations": {"summary": "orders cannot be scraped", "runbook_url": "https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#service-target-down"},
+      "startsAt": "2026-12-19T10:00:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.example/graph?g0.expr=up%7Bnamespace%3D%22shop%22%7D+%3D%3D+0",
+      "fingerprint": "8f3c1a2b4d5e6f70"
+    }
+  ]
+}

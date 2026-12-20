@@ -1,0 +1,3 @@
+Remediation service in {{ .Release.Namespace }}, mode {{ .Values.mode }}. Webhook on {{ .Values.ports.webhook }}, metrics and health on {{ .Values.ports.ops }}.
+Image: {{ include "remediation.image" . }}
+Kill switch: kubectl -n {{ .Release.Namespace }} create configmap {{ .Values.killSwitch }}   (docs/runbooks/remediation.md)

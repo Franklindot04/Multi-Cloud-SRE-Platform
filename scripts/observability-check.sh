@@ -55,10 +55,19 @@
 #      configuration, a read-only root filesystem and no capabilities, receives six test alerts through its API
 #      (scripts/alertmanager-check.py): they go to the right receivers and the inhibitions hide what they should
 #      the delivery rules (aborted, degraded and paused rollouts, failed analysis runs, the controller) are linted and unit tested the same way
+#      the platform rules (crash loops, Argo CD syncs and health, Alertmanager deliveries) are linted and unit tested the same way
 #      the two queries of the canary analysis (deploy/helm/service, rollout mode) are run by promtool against synthetic series: all good,
 #      canary failing, canary slow and four kinds of no traffic, and the tests are shown to fail on a broken query; the address the
 #      analysis queries is the Prometheus Service the stack renders
+#      the remediation route (values-remediation-true.yaml of the stack) passes amtool check-config, and amtool sends every assist
+#      alert of docs/remediation/catalogue.md to the receiver remediation as well as to its page or ticket receiver, and every other
+#      alert only to the receiver it had before
 #   6. shellcheck on the scripts, through scripts/shellcheck.sh (same flags and version as CI)
+#
+# The remediation service (platform/observability/remediation, docs/adr/0030-automated-remediation.md) is covered in step 4 too:
+# its chart meets the restricted level, renders no volume or Ingress, fits the AppProject and uses the observability class; its
+# RBAC is exactly the ADR's (remediation-rbac); the stack rendered with values-remediation-true.yaml has the remediation receiver
+# and route and is otherwise the same as without it (alertmanager-remediation); values-remediation-false.yaml changes nothing.
 #
 # Tools that are not installed are skipped with a message. Nothing is installed in a cluster.
 #
@@ -222,6 +231,24 @@ else
   render otel-collector "$root/otel-collector" > "$work/collector.yaml" || status=1
   render observability-monitors "$root/monitors" > "$work/monitors.yaml" || status=1
   render observability-network-policies "$root/network-policies" -f "$root/network-policies/ci/aws-params.yaml" > "$work/network-policies.yaml" || status=1
+  render kube-prometheus-stack "$stack" -f "$stack/values.yaml" -f "$stack/values-remediation-true.yaml" --include-crds > "$work/stack-remediation.yaml" || status=1
+  render kube-prometheus-stack "$stack" -f "$stack/values.yaml" -f "$stack/values-remediation-false.yaml" --include-crds > "$work/stack-remediation-false.yaml" || status=1
+  render remediation "$root/remediation" -f "$root/remediation/values.yaml" -f "$root/remediation/ci/aws-params.yaml" > "$work/remediation.yaml" || status=1
+  # The render Argo CD makes: the value files of the ApplicationSet, in its order, from the chart's directory, with the real images.yaml. A file
+  # listed after images.yaml that sets the image again (the chart's own values.yaml) would empty the registry and fail here.
+  appset_files=()
+  while IFS= read -r f; do appset_files+=(-f "$root/remediation/$f"); done < <("$contract_py" -c 'import sys, yaml
+for f in yaml.safe_load(open(sys.argv[1]))["spec"]["template"]["spec"]["source"]["helm"]["valueFiles"]:
+    print(f)' platform/argocd/apps/101-observability-remediation.yaml)
+  registry="$(sed -n 's/^  registry: *//p' deploy/helm/values/images.yaml | head -1)"
+  if render remediation "$root/remediation" "${appset_files[@]}" > "$work/remediation-appset.yaml" 2> "$work/remediation-appset.err" \
+    && grep -q "image: \"\{0,1\}$registry/remediation:" "$work/remediation-appset.yaml"; then
+    echo "    the remediation chart renders with the value files of its ApplicationSet, and its image is from $registry"
+  else
+    echo "    FAIL the remediation chart does not render with the value files of its ApplicationSet, or its image is not from images.yaml"
+    cat "$work/remediation-appset.err"
+    status=1
+  fi
 
   for check in restricted ephemeral grafana-admin alertmanager; do contract "$check" "kube-prometheus-stack" "$work/stack.yaml"; done
   contract project-fit "kube-prometheus-stack" "$work/stack.yaml" "$project" "$namespace"
@@ -230,6 +257,21 @@ else
   contract alertmanager "kube-prometheus-stack + values-persistent.yaml" "$work/stack-persistent.yaml"
   contract project-fit "kube-prometheus-stack + values-persistent.yaml" "$work/stack-persistent.yaml" "$project" "$namespace"
   contract grafana-datasources "kube-prometheus-stack" "$work/stack.yaml"
+  # The remediation route: the same configuration plus one receiver and one route first, only where the label picks the file.
+  contract alertmanager-remediation "kube-prometheus-stack + values-remediation-true.yaml" "$work/stack-remediation.yaml" "$work/stack.yaml"
+  contract restricted "kube-prometheus-stack + values-remediation-true.yaml" "$work/stack-remediation.yaml"
+  contract project-fit "kube-prometheus-stack + values-remediation-true.yaml" "$work/stack-remediation.yaml" "$project" "$namespace"
+  if cmp -s "$work/stack.yaml" "$work/stack-remediation-false.yaml"; then
+    echo "    values-remediation-false.yaml renders the stack unchanged"
+  else
+    echo "    FAIL values-remediation-false.yaml changes the render of the stack; it must change nothing"
+    status=1
+  fi
+  contracts=$((contracts + 1))
+  # The remediation service: restricted, nothing persistent, inside the AppProject, and the RBAC of the ADR exactly.
+  for check in restricted ephemeral hooks; do contract "$check" "remediation" "$work/remediation.yaml"; done
+  contract project-fit "remediation" "$work/remediation.yaml" "$project" "$namespace"
+  contract remediation-rbac "remediation" "$work/remediation.yaml" docs/adr/0030-automated-remediation.md
   # The persistent values must switch the volumes on, or the documented option does nothing.
   if "$contract_py" scripts/chart-contract-check.py ephemeral persistent < "$work/stack-persistent.yaml" > /dev/null; then
     echo "    FAIL values-persistent.yaml does not render any persistent storage"
@@ -248,6 +290,7 @@ else
   contract project-fit "observability-monitors" "$work/monitors.yaml" "$project" "$namespace"
   contract scaling-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/alerts.md
   contract delivery-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/progressive-delivery.md
+  contract platform-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/alerts.md
   contract project-fit "observability-network-policies" "$work/network-policies.yaml" "$project" "$namespace"
   contract network-policies "observability-network-policies" "$work/network-policies.yaml"
   contract hooks "observability-network-policies" "$work/network-policies.yaml"
@@ -292,6 +335,7 @@ else
   contract priority "alloy" "$work/alloy.yaml" platform-observability
   contract priority "tempo" "$work/tempo.yaml" platform-observability
   contract priority "tempo + values-persistent.yaml" "$work/tempo-persistent.yaml" platform-observability
+  contract priority "remediation" "$work/remediation.yaml" platform-observability
 
   render observability-dashboards "$root/dashboards" > "$work/dashboards.yaml" || status=1
   contract project-fit "observability-dashboards" "$work/dashboards.yaml" "$project" "$namespace"
@@ -437,6 +481,49 @@ for d in yaml.safe_load_all(sys.stdin):
     route_test ticket severity=ticket alertname=SLOBurnRateTicketSlow slo=notifier-delivery service=notifier
     route_test default severity=warning alertname=SomethingElse
     route_test default alertname=NoSeverity
+    # The remediation route, with values-remediation-true.yaml: each assist alert of the catalogue goes to the service and still to
+    # its page or ticket receiver; each never alert goes only where it went before.
+    "$contract_py" -c 'import base64, sys, yaml
+yaml.SafeLoader.add_constructor("tag:yaml.org,2002:value", lambda loader, node: loader.construct_scalar(node))
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d.get("kind") == "Secret" and d["metadata"]["name"].startswith("alertmanager-"):
+        sys.stdout.write(base64.b64decode(d["data"]["alertmanager.yaml"]).decode())' < "$work/stack-remediation.yaml" > "$work/am/alertmanager-remediation.yaml"
+    if amtool check-config /c/alertmanager-remediation.yaml > "$work/amtool-check.out" 2>&1; then
+      echo "    amtool check-config with the remediation route: $(sed -n 's/^ *- //p' "$work/amtool-check.out" | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+    else
+      echo "    FAIL amtool check-config on the configuration with the remediation route"
+      cat "$work/amtool-check.out"
+      status=1
+    fi
+    remediation_routes=0
+    # The summary table of the catalogue: name, severity and verdict of each alert.
+    # shellcheck disable=SC2016 # the backquotes are the Markdown code marks of the table, not a command
+    catalogue_rows='s/^| `\([A-Za-z]*\)` | \([a-z]*\) | \([a-z]*\) |.*/\1 \2 \3/p'
+    while read -r alert severity verdict; do
+      want="$severity"
+      [ "$verdict" != "assist" ] || want="remediation,$severity"
+      if amtool config routes test --config.file=/c/alertmanager-remediation.yaml --verify.receivers="$want" \
+        alertname="$alert" severity="$severity" service=orders namespace=shop > "$work/amtool-route.out" 2>&1; then
+        remediation_routes=$((remediation_routes + 1))
+      else
+        echo "    FAIL routing with the remediation route: $alert ($verdict, $severity) should go to $want"
+        cat "$work/amtool-route.out"
+        status=1
+      fi
+    done < <(sed -n "$catalogue_rows" docs/remediation/catalogue.md)
+    if [ "$remediation_routes" -ne 22 ]; then
+      echo "    FAIL expected 22 alerts of the catalogue to route as their verdict says, $remediation_routes did"
+      status=1
+    else
+      echo "    routing with the remediation route: the 17 assist alerts also go to remediation, the 5 others do not"
+    fi
+    if amtool config routes test --config.file=/c/alertmanager-remediation.yaml --verify.receivers=default alertname=SomethingElse severity=warning > "$work/amtool-route.out" 2>&1; then
+      echo "    routing with the remediation route: an alert outside the catalogue -> default"
+    else
+      echo "    FAIL routing with the remediation route: an alert outside the catalogue should go to default only"
+      cat "$work/amtool-route.out"
+      status=1
+    fi
     am_container="observability-check-am-$$"
     if docker run -d --rm --name "$am_container" -p 127.0.0.1::9093 --read-only --tmpfs /alertmanager --cap-drop ALL \
       --security-opt no-new-privileges --user 65534:65534 -v "$work/am:/c:ro" "$am_image" \
@@ -537,6 +624,32 @@ for d in yaml.safe_load_all(sys.stdin):
       echo "    the delivery unit tests pass"
     else
       echo "    FAIL the delivery unit tests"
+      cat "$work/promtool-test.out"
+      status=1
+    fi
+  fi
+  # The platform rules (crash loops, Argo CD, Alertmanager): the same, for the PrometheusRule "platform".
+  if [ -n "$prom_image" ]; then
+    mkdir -p "$work/platform"
+    "$contract_py" -c 'import sys, yaml
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d.get("kind") == "PrometheusRule" and d["metadata"]["name"] == "platform":
+        yaml.safe_dump({"groups": d["spec"]["groups"]}, sys.stdout, sort_keys=False, width=250)' < "$work/monitors.yaml" > "$work/platform/platform-rules.yaml"
+    cp "$root/monitors/tests/platform-rules.test.yaml" "$work/platform/"
+    promtool="docker run --rm --entrypoint /bin/promtool -v $work/platform:/platform -w /platform $prom_image"
+    # shellcheck disable=SC2086 # the command is a fixed word list
+    if $promtool check rules --lint-fatal platform-rules.yaml > "$work/promtool-check.out" 2>&1; then
+      echo "    promtool check rules: $(sed -n 's/^ *SUCCESS: *//p' "$work/promtool-check.out" | head -1) in the platform rules"
+    else
+      echo "    FAIL promtool check rules on the platform rules"
+      cat "$work/promtool-check.out"
+      status=1
+    fi
+    # shellcheck disable=SC2086
+    if $promtool test rules platform-rules.test.yaml > "$work/promtool-test.out" 2>&1; then
+      echo "    the platform unit tests pass"
+    else
+      echo "    FAIL the platform unit tests"
       cat "$work/promtool-test.out"
       status=1
     fi

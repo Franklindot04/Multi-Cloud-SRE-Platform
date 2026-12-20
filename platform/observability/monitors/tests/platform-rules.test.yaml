@@ -1,0 +1,202 @@
+---
+# Unit tests for the alerts on crash loops, Argo CD and Alertmanager (templates/platform-rules.yaml, docs/runbooks/alerts.md).
+#
+# scripts/observability-check.sh renders the monitors chart, writes the rules of the PrometheusRule "platform" to
+# platform-rules.yaml next to a copy of this file, and runs `promtool test rules` with the promtool of the Prometheus image
+# the stack deploys, as for scaling-rules.test.yaml.
+#
+# Every series has one sample a minute and the rules are evaluated every minute. An alert is pending from the first
+# evaluation that sees the condition and fires once the condition has held for the `for` time. Each scenario also has a case
+# that must stay quiet.
+rule_files:
+  - platform-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # --- PodCrashLooping (15m) ---
+  # orders crashes from minute 0. Between restarts the reason is gone for a minute now and then, which the 5-minute max hides. A
+  # pod in kube-system crashes too, which is not the platform's. A notifier pod crashes for 8 minutes and then runs.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_waiting_reason{
+          namespace="shop", pod="orders-x2x9q", container="orders", reason="CrashLoopBackOff"}'
+        values: '1 1 1 0 1 1 1 0 1 1 1 0 1 1 1 0 1 1 1 0 1x20'
+      - series: 'kube_pod_container_status_waiting_reason{
+          namespace="kube-system", pod="coredns-1", container="dns", reason="CrashLoopBackOff"}'
+        values: '1x40'
+      - series: 'kube_pod_container_status_waiting_reason{
+          namespace="shop", pod="notifier-abcde", container="notifier", reason="CrashLoopBackOff"}'
+        values: '1x8 0x32'
+    alert_rule_test:
+      - alertname: PodCrashLooping
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: PodCrashLooping
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: shop
+              pod: orders-x2x9q
+              container: orders
+            exp_annotations:
+              summary: "shop/orders-x2x9q is crash looping"
+              description: >-
+                The container orders of shop/orders-x2x9q has been in CrashLoopBackOff for 15m. It starts and exits again; the
+                reason is in its previous log.
+              runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#pod-crash-looping
+      - alertname: PodCrashLooping
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: shop
+              pod: orders-x2x9q
+              container: orders
+            exp_annotations:
+              summary: "shop/orders-x2x9q is crash looping"
+              description: >-
+                The container orders of shop/orders-x2x9q has been in CrashLoopBackOff for 15m. It starts and exits again; the
+                reason is in its previous log.
+              runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#pod-crash-looping
+
+  # Another waiting reason is not a crash loop.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_waiting_reason{
+          namespace="shop", pod="gateway-1", container="gateway", reason="ImagePullBackOff"}'
+        values: '1x40'
+    alert_rule_test:
+      - alertname: PodCrashLooping
+        eval_time: 30m
+        exp_alerts: []
+
+  # --- ArgoCDSyncFailed (5m, failures in the last 30m) ---
+  # A series that exists from minute 0 has no history 30 minutes back, so the first 30 minutes of the test are not evaluated. orders
+  # fails a sync at minute 50: the failure creates its counter series at 1, which only the second half of the expression sees.
+  # payments failed long ago (its counter is 1 from the start) and fails again at minute 71. A dry run that fails and a successful
+  # sync do not count.
+  - interval: 1m
+    input_series:
+      - series: 'argocd_app_sync_total{namespace="argocd", name="apps-orders", project="apps", phase="Failed", dry_run="false"}'
+        values: '_x50 1x40'
+      - series: 'argocd_app_sync_total{namespace="argocd", name="apps-payments", project="apps", phase="Error", dry_run="false"}'
+        values: '1x70 2x20'
+      - series: 'argocd_app_sync_total{namespace="argocd", name="apps-gateway", project="apps", phase="Failed", dry_run="true"}'
+        values: '_x50 1x40'
+      - series: 'argocd_app_sync_total{namespace="argocd", name="apps-notifier", project="apps", phase="Succeeded", dry_run="false"}'
+        values: '_x50 1+1x40'
+    alert_rule_test:
+      - alertname: ArgoCDSyncFailed
+        eval_time: 53m
+        exp_alerts: []
+      - alertname: ArgoCDSyncFailed
+        eval_time: 56m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: argocd
+              name: apps-orders
+              project: apps
+            exp_annotations:
+              summary: "Argo CD failed to sync apps-orders"
+              description: >-
+                A sync of the Application apps-orders (project apps) ended Failed or Error in the last 30m. What is in Git is
+                not what runs. The reason is the operation message of the Application.
+              runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#argo-cd-sync-failed
+      # Thirty minutes after its failure orders is quiet again; payments' failure at minute 71 fires from minute 76.
+      - alertname: ArgoCDSyncFailed
+        eval_time: 82m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: argocd
+              name: apps-payments
+              project: apps
+            exp_annotations:
+              summary: "Argo CD failed to sync apps-payments"
+              description: >-
+                A sync of the Application apps-payments (project apps) ended Failed or Error in the last 30m. What is in Git is
+                not what runs. The reason is the operation message of the Application.
+              runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#argo-cd-sync-failed
+
+  # --- ArgoCDApplicationUnhealthy (30m) ---
+  # orders is OutOfSync from minute 0, Healthy then Degraded: the move between the two does not restart the 30 minutes. payments is
+  # OutOfSync for 20 minutes and then Synced. gateway is Progressing for 40 minutes (a canary): not this alert.
+  - interval: 1m
+    input_series:
+      - series: 'argocd_app_info{
+          namespace="argocd", name="apps-orders", project="apps", sync_status="OutOfSync", health_status="Healthy"}'
+        values: '1x15'
+      - series: 'argocd_app_info{
+          namespace="argocd", name="apps-orders", project="apps", sync_status="Synced", health_status="Degraded"}'
+        values: '_x15 1x30'
+      - series: 'argocd_app_info{
+          namespace="argocd", name="apps-payments", project="apps", sync_status="OutOfSync", health_status="Healthy"}'
+        values: '1x20'
+      - series: 'argocd_app_info{
+          namespace="argocd", name="apps-payments", project="apps", sync_status="Synced", health_status="Healthy"}'
+        values: '_x20 1x25'
+      - series: 'argocd_app_info{
+          namespace="argocd", name="apps-gateway", project="apps", sync_status="Synced", health_status="Progressing"}'
+        values: '1x45'
+    alert_rule_test:
+      - alertname: ArgoCDApplicationUnhealthy
+        eval_time: 29m
+        exp_alerts: []
+      - alertname: ArgoCDApplicationUnhealthy
+        eval_time: 31m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: argocd
+              name: apps-orders
+              project: apps
+            exp_annotations:
+              summary: "apps-orders has been OutOfSync or Degraded for 30m"
+              description: >-
+                The Application apps-orders (project apps) has been OutOfSync or Degraded for 30m, although it syncs
+                automatically. Read its sync and health status in Argo CD.
+              runbook_url: "https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#argo-cd-applicat\
+                ion-unhealthy"
+
+  # --- AlertmanagerNotificationsFailing (15m) ---
+  # The webhook integration fails one notification a minute from minute 0; email has failed before and stays flat. Another
+  # namespace's Alertmanager is not this one.
+  - interval: 1m
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{namespace="observability", pod="alertmanager-0", integration="webhook"}'
+        values: '0+1x40'
+      - series: 'alertmanager_notifications_failed_total{namespace="observability", pod="alertmanager-0", integration="email"}'
+        values: '3x40'
+      - series: 'alertmanager_notifications_failed_total{namespace="elsewhere", pod="alertmanager-0", integration="slack"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - alertname: AlertmanagerNotificationsFailing
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: AlertmanagerNotificationsFailing
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              namespace: observability
+              integration: webhook
+            exp_annotations:
+              summary: "Alertmanager is failing to send notifications to webhook"
+              description: >-
+                Alertmanager has failed deliveries to the webhook integration for 15m. Alerts routed there are not arriving. Its log
+                names the receiver and the error.
+              runbook_url: "https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#alertmanager-no\
+                tifications-failing"
+
+  # Failures that stop: the rate falls to 0 once the 15-minute window has passed the last one, before the alert could fire.
+  - interval: 1m
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{namespace="observability", pod="alertmanager-0", integration="webhook"}'
+        values: '0 1 2 3 4x40'
+    alert_rule_test:
+      - alertname: AlertmanagerNotificationsFailing
+        eval_time: 25m
+        exp_alerts: []

@@ -58,15 +58,15 @@ Library choices (checked on 2026-10-27)
 | orders | Valkey client | valkey-py | 6.2.0 | MIT |
 | orders | AMQP client | aio-pika | 10.2.1 | Apache-2.0 |
 | notifier | AMQP client | amqp091-go | 1.16.0 | BSD-2-Clause |
-| payments | Migrations | Flyway Community | 12.4.0 (managed by Spring Boot 4.1.2) | Apache-2.0 |
+| payments | Migrations | Flyway Community | 12.4.0 (managed by Spring Boot 4.1.4) | Apache-2.0 |
 | payments | Connection pool | HikariCP | 7.0.2 (managed) | Apache-2.0 |
-| payments | PostgreSQL driver | PostgreSQL JDBC | 42.7.14 (managed) | BSD-2-Clause |
+| payments | PostgreSQL driver | PostgreSQL JDBC | 42.7.15 (managed) | BSD-2-Clause |
 
 - **asyncpg**: the maintained native async PostgreSQL driver, fast, with a built-in pool and explicit transactions, and it fits the async FastAPI service without a thread pool. `psycopg` 3 was rejected because it is LGPL-3.0. SQLAlchemy and Alembic were not used: the schema is small, and a hundred-line runner with checksums and an advisory lock is easier to audit than an ORM and its migration framework.
 - **valkey-py** is the Valkey project's own client and is MIT licensed, with an asyncio API. `redis-py` (MIT) would also work against Valkey; the Valkey client keeps the dependency aligned with the server chosen in [ADR-0014](0014-data-layer.md).
 - **aio-pika** is the maintained asyncio client for RabbitMQ (Apache-2.0), with robust reconnection and publisher confirms.
 - **amqp091-go** is the RabbitMQ team's maintained Go client (the original `streadway/amqp` is archived). The notifier needs no database or cache client.
-- **Flyway** gives versioned, checksummed, lock-protected migrations from plain SQL, with the lock taken through a PostgreSQL advisory lock. Version 12.4.0 is the one Spring Boot 4.1.2 manages; the newer 13.x line is outside that management and was not adopted. Boot's JDBC and Flyway auto-configuration is **not** used (HikariCP, the driver and Flyway are plain dependencies), so the service cannot migrate at startup. Liquibase was not chosen: its changelog formats add a layer the project does not need. `golang-migrate`, `goose` and `pgx` were evaluated for Go and not needed.
+- **Flyway** gives versioned, checksummed, lock-protected migrations from plain SQL, with the lock taken through a PostgreSQL advisory lock. Version 12.4.0 is the one Spring Boot 4.1.4 manages (as 4.1.2 did); the newer 13.x line is outside that management and was not adopted. Boot's JDBC and Flyway auto-configuration is **not** used (HikariCP, the driver and Flyway are plain dependencies), so the service cannot migrate at startup. Liquibase was not chosen: its changelog formats add a layer the project does not need. `golang-migrate`, `goose` and `pgx` were evaluated for Go and not needed.
 
 Deferred
 
