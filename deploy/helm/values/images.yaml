@@ -5,11 +5,12 @@
 # built from, and each digest pins the exact image for that service.
 image:
   registry: ghcr.io/franklindot04
-  tag: "3563ec180ec022d58fbd053aab7bef8778822f86"
+  tag: "e0171fba6715f48117b7e5c8a0ae250a43e1ed15"
 
 # sha256 digests per service, written together with the tag. A digest takes precedence over the tag when pulling.
 digests:
-  gateway: "sha256:d839a41d86c8e19948a9ce5c90123b881bc17d04fb76d5c2750f95e4d3eef052"
-  orders: "sha256:310dc161af3d67a44a3e56851b3220390adf15c1d1b2ed632a0c949316951784"
-  payments: "sha256:df565f61d48b1a546221572a792233d9cb7612bc8b132a0407155afc1ae0a2ac"
-  notifier: "sha256:9dd05ab0969d2f37eb13e8c08f916a0684872fae8f3147f8f70c617e51a238b9"
+  gateway: "sha256:6cfbade6d6066834a347af0b4fac2cd006e7fcead4467bda895553e57b06af03"
+  orders: "sha256:8c49a79e85fd62e3d7786679ca3bb1ccfb1fc76019879f266ede2212167f6c06"
+  payments: "sha256:42f7082405b82ceca43c2c2f04f487edb16e2c4b23fbe5523e85e2c980301ecf"
+  notifier: "sha256:98823efd9d5f9b7c2b8dc4b1493cefcb4c685b95b80ddb95a946370871585a3c"
+  remediation: "sha256:7c806493cb30b89ebef044611818a0e4d5323f2583dca2cd5a21c1a1c028db12"
