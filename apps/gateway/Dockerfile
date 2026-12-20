@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Build stage: pinned toolchain. Base image digests are pinned in a later change (see apps/README.md).
-FROM golang:1.27.3-alpine3.23 AS build
+# Build stage: pinned toolchain. Base images are pinned by version tag, not by digest (see apps/README.md).
+FROM golang:1.27.5-alpine3.24 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

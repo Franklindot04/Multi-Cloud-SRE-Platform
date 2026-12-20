@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 
 # Build stage: Maven with a Java 25 (LTS) JDK. Tests run separately (make apps-test), not in the image build.
-# Base image digests are pinned in a later change (see apps/README.md).
-FROM maven:3.9.12-eclipse-temurin-25-noble AS build
+# Base images are pinned by version tag, not by digest (see apps/README.md).
+FROM maven:3.9.16-eclipse-temurin-25-noble AS build
 WORKDIR /build
 COPY pom.xml .
+# The retry settings for Maven Central (429 Too Many Requests); the wrapper is not needed here.
+COPY .mvn/maven.config .mvn/maven.config
 COPY src src
 RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp -q package -DskipTests
 

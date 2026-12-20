@@ -2,7 +2,7 @@
 
 # Build stage: pinned toolchain, the same as the gateway and the notifier. Base images are pinned by version tag, not by
 # digest, like the services' (see apps/README.md).
-FROM golang:1.27.3-alpine3.23 AS build
+FROM golang:1.27.5-alpine3.24 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

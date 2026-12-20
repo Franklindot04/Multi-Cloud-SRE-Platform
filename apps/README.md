@@ -15,22 +15,23 @@ By default storage is in memory behind a repository interface in every service, 
 
 ## Pinned versions
 
-Checked on **2026-10-26**.
+Checked on **2026-10-26**; the Go, Python, Spring Boot and Maven patch releases and the base images were brought up to date on **2026-12-20**.
 
 | Component | Version | Where checked |
 | --- | --- | --- |
-| Go | 1.27.3 | go.dev download list (latest stable; 1.26.10 is the previous release) |
-| Python | 3.14.9 | endoflife.date. 3.15.1 exists (released 2026-10-09) but is two weeks old; 3.14 is the mature release with full wheel support for the pinned dependencies |
-| Java | 25 (LTS) | The current Long-Term Support release; JDK image `maven:3.9.12-eclipse-temurin-25-noble` |
+| Go | 1.27.5 | go.dev download list (latest stable on 2026-12-20; fixes the net/http and other standard library vulnerabilities of 1.27.3, for example CVE-2026-97044; 1.26.12 is the previous release line) |
+| Python | 3.14.11 | The Docker Hub `python` tags (the newest 3.14 patch on 2026-12-20). The 3.15 line exists (3.15.1 released 2026-10-09); 3.14 stays the line the dependencies are locked and tested with |
+| Java | 25 (LTS) | The current Long-Term Support release; JDK image `maven:3.9.16-eclipse-temurin-25-noble` |
 | FastAPI | 0.162.0 | PyPI |
 | Uvicorn | 0.54.0 | PyPI |
 | HTTPX | 0.28.1 | PyPI |
 | Pydantic | 2.14.1 | PyPI (pulled in by FastAPI, pinned by the lock file) |
 | prometheus-client (Python) | 0.26.0 | PyPI |
-| Spring Boot | 4.1.2 | Maven Central, endoflife.date (4.1 released 2026-06-30; 3.5 is already past its end of life) |
+| Spring Boot | 4.1.4 | Maven Central, endoflife.date (4.1 released 2026-06-30; 3.5 is already past its end of life). 4.1.4 is the newest 4.1 patch on 2026-12-20 |
 | Prometheus Java client (`prometheus-metrics-*`) | 1.10.0 | Maven Central. Overrides the 1.7.0 managed by Spring Boot, set with `prometheus-client.version` in the POM |
 | Prometheus Go client (`client_golang`) | v1.25.0 | Go module proxy |
-| Maven (wrapper) | 3.9.12 | Maven Central |
+| `golang.org/x/net` (gateway, notifier; indirect, through gRPC) | v0.64.0 | Go module proxy. The first release that fixes CVE-2026-78661, CVE-2026-97044 and CVE-2026-97047 of v0.60.0; it brings `golang.org/x/sys` v0.50.0 and `golang.org/x/text` v0.44.0 |
+| Maven (wrapper) | 3.9.16 | Maven Central (newest 3.9 patch on 2026-12-20) |
 | Checkstyle (plugin / engine) | 3.6.0 / 14.3.0 | Maven Central |
 | Test and lint tools | pytest 9.1.1, pytest-asyncio 1.4.1, ruff 0.17.2 | PyPI |
 
@@ -44,9 +45,9 @@ Checked on **2026-10-27**. Each choice is justified in [ADR-0015](../docs/adr/00
 | orders | valkey-py (Valkey client) | 6.2.0 | MIT | PyPI |
 | orders | aio-pika (AMQP client) | 10.2.1 | Apache-2.0 | PyPI (pulls in aiormq 7.2.4 and pamqp 4.0.1) |
 | notifier | amqp091-go (AMQP client) | v1.16.0 | BSD-2-Clause | Go module proxy |
-| payments | Flyway (`flyway-core`, `flyway-database-postgresql`) | 12.4.0 | Apache-2.0 | Managed by Spring Boot 4.1.2 (the newer 13.x line is not in its dependency management) |
-| payments | HikariCP | 7.0.2 | Apache-2.0 | Managed by Spring Boot 4.1.2 |
-| payments | PostgreSQL JDBC driver | 42.7.14 | BSD-2-Clause | Managed by Spring Boot 4.1.2 |
+| payments | Flyway (`flyway-core`, `flyway-database-postgresql`) | 12.4.0 | Apache-2.0 | Managed by Spring Boot 4.1.4 (the newer 13.x line is not in its dependency management) |
+| payments | HikariCP | 7.0.2 | Apache-2.0 | Managed by Spring Boot 4.1.4 |
+| payments | PostgreSQL JDBC driver | 42.7.15 | BSD-2-Clause | Managed by Spring Boot 4.1.4 |
 
 Local data images (unchanged from the data layer change): `postgres:18.6-alpine`, `valkey/valkey:9.1.2`, `rabbitmq:4.4.0-management`.
 
@@ -56,13 +57,13 @@ Python dependencies are locked with hashes in `orders/requirements.txt` (and `re
 
 | Stage | Image |
 | --- | --- |
-| Go build | `golang:1.27.3-alpine3.23` |
+| Go build | `golang:1.27.5-alpine3.24` (there is no 1.27.5 tag on Alpine 3.23; the build stage moved to 3.24, the runtime is distroless) |
 | Go runtime (gateway, notifier, remediation) | `gcr.io/distroless/static-debian13:nonroot` |
-| Python build and runtime (orders) | `python:3.14.9-slim-trixie` |
-| Java build | `maven:3.9.12-eclipse-temurin-25-noble` |
+| Python build and runtime (orders) | `python:3.14.11-slim-trixie` |
+| Java build | `maven:3.9.16-eclipse-temurin-25-noble` |
 | Java runtime (payments) | `gcr.io/distroless/java25-debian13:nonroot` |
 
-Images are pinned to specific version tags. CI builds `linux/amd64` images and publishes them to `ghcr.io/<owner>/<service>`. The distroless `nonroot` tags move with security updates, so they are the least strict pin. **Digest pinning** of the base images (`image@sha256:...`) is still open: it needs a job that resolves each tag to a digest, writes it into the Dockerfiles and proposes updates. The published images are scanned, signed and have an SBOM and provenance ([ADR-0019](../docs/adr/0019-image-supply-chain.md)).
+Images are pinned to specific version tags. The official images rebuild only the newest patch tag of a line with the operating system's security updates, so an older patch tag (for example `python:3.14.9-slim-trixie`) falls behind and its scan fails; the fix is the newest patch tag of the same line, not an ignore entry. CI builds `linux/amd64` images and publishes them to `ghcr.io/<owner>/<service>`. The distroless `nonroot` tags move with security updates, so they are the least strict pin. **Digest pinning** of the base images (`image@sha256:...`) is still open: it needs a job that resolves each tag to a digest, writes it into the Dockerfiles and proposes updates. The published images are scanned, signed and have an SBOM and provenance ([ADR-0019](../docs/adr/0019-image-supply-chain.md)).
 
 ## Conventions shared by every service
 

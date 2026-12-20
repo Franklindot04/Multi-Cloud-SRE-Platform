@@ -12,7 +12,7 @@
 #
 # Environment:
 #   JAVA_IMAGE  Maven image used for payments when no local JDK 25 exists
-#               (default maven:3.9.12-eclipse-temurin-25-noble)
+#               (default maven:3.9.16-eclipse-temurin-25-noble)
 #   APPS_SERVICES  space-separated services to act on (gateway notifier orders payments remediation); default all.
 #               The shell script lint step runs only when this is unset. CI uses it for per-service jobs.
 #   INTEGRATION_NETWORK  compose network of the integration stack (default sre-sample-integration_default);
@@ -37,7 +37,7 @@ esac
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 apps="apps"
-java_image="${JAVA_IMAGE:-maven:3.9.12-eclipse-temurin-25-noble}"
+java_image="${JAVA_IMAGE:-maven:3.9.16-eclipse-temurin-25-noble}"
 status=0
 ran=0
 skipped=0
