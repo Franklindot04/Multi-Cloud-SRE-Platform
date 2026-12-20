@@ -83,7 +83,7 @@ Add `--context <EKS_CONTEXT>` to each. The promote patch in the source has two m
 
 - **Abort** sets the canary weight to zero, so the canary pods are scaled down (as far as the stable pods being available allows) and the stable pods keep serving. The rollout stays aborted, and Argo CD shows `Degraded`, until the spec changes or it is retried. An aborted rollout does not retry by itself.
 - **Retry** starts the same revision again from the first step. Do it only after the cause is fixed (for example Prometheus was down).
-- **Roll back** by changing Git: revert the pull request that changed `images.yaml` (or the values). That is a new revision equal to the stable one, and Rollouts goes back to it without steps, because it is already the stable ReplicaSet. The plugin has `undo`, and a patch of the pod template would work, but Argo CD would put the spec back from Git, so the revert in Git is the way. The procedure for the images is in [releasing images](releasing-images.md#roll-back-to-a-previous-version).
+- **Roll back** by changing Git: revert the pull request that changed `images.yaml` (or the values). While the bad release is still in its steps, the revert equals the stable ReplicaSet and Rollouts goes back to it without steps. Once a release has completed, the revert is a new revision like any other and goes through the steps and the analysis again; to skip them, `promote --full` the reverted revision (as Argo Rollouts documents for re-applying an older manifest; not seen on a cluster). The plugin has `undo`, and a patch of the pod template would work, but Argo CD would put the spec back from Git, so the revert in Git is the way. The procedure for the images is in [releasing images](releasing-images.md#roll-back-to-a-previous-version).
 
 What Argo CD shows (from its built-in health check for a `Rollout`, read in its source at v3.5.6; not seen on a cluster):
 
@@ -409,3 +409,46 @@ These are for a session with four nodes (`node_desired_size = 4`) and everything
 - **Step 19. The other nine,** in the order of the chaos runbook, with Argo CD paused for the four workloads that are scaled to zero. Expected: each ends in 0 or in a finding recorded in its result file; a status 5 means the Application was not paused (`skip-reconcile` did not stop the self-heal, or the ApplicationSet put it back), which is a finding about the platform, not about the experiment. After each, the cluster is as it was (`scripts/chaos-run.sh --cleanup` lists nothing), and every paused Application is resumed.
 
 Stop the load (`scripts/chaos-load.sh stop`) and run `scripts/chaos-run.sh --cleanup` before the teardown, as the [chaos runbook](chaos.md#teardown) says. The teardown scripts also remove the load pod and its policy, remove the `skip-reconcile` annotation from any Application that still has it, and warn about other chaos leftovers, so a game day that was not tidied up does not make the teardown hang.
+
+### Remediation checks (first time, after the checks above and before the teardown of step 15)
+
+These cover the read-only remediation service ([remediation runbook](remediation.md), [ADR-0030](../adr/0030-automated-remediation.md)). They need its image digest pinned in `deploy/helm/values/images.yaml` by a release (the bootstrap script warns when it is not). Without it the pod cannot pull and steps 21 to 25 cannot pass, though nothing else is affected.
+
+- **Step 20. Bootstrap with the flag.** Add `--enable-remediation` to the bootstrap command of step 5, dry run first. Expected: `"platform.example/remediation": "true"` in the printed Secret, and no warning about a missing remediation digest. Then run it without `--dry-run`.
+- **Step 21. The Application and the pod.** Expected: `observability-remediation-in-cluster` Synced and Healthy, one pod `remediation-...` 1/1, and the log says it started in mode `dry-run`.
+
+    ```bash
+    kubectl --context <EKS_CONTEXT> -n argocd get application observability-remediation-in-cluster
+    kubectl --context <EKS_CONTEXT> -n observability get deploy,pods -l app.kubernetes.io/name=remediation
+    kubectl --context <EKS_CONTEXT> -n observability logs deploy/remediation --tail=20
+    ```
+
+- **Step 22. Its rights are only reads.** Expected: `yes` for the first two, `no` for the others.
+
+    ```bash
+    SA=system:serviceaccount:observability:remediation
+    kubectl --context <EKS_CONTEXT> auth can-i list pods -n shop --as "$SA"
+    kubectl --context <EKS_CONTEXT> auth can-i get configmap/remediation-stop -n observability --as "$SA"
+    kubectl --context <EKS_CONTEXT> auth can-i get secrets -n shop --as "$SA"
+    kubectl --context <EKS_CONTEXT> auth can-i get pods --subresource=log -n shop --as "$SA"
+    kubectl --context <EKS_CONTEXT> auth can-i delete pods -n shop --as "$SA"
+    kubectl --context <EKS_CONTEXT> auth can-i get configmap/other -n observability --as "$SA"
+    ```
+
+- **Step 23. The routing and the network policies.** In Alertmanager (port-forward 9093), **Status** shows the receiver `remediation` and its route first. In Prometheus, `up{job="remediation"}` is 1, which proves the scrape through the policies. The webhook path is proven by step 24.
+- **Step 24. A dry-run snapshot.** Fire a test alert straight at Alertmanager and look for the records in Grafana, as in [Test it](remediation.md#test-it). Expected: a decision record `dry_run` and the snapshot parts `alert`, `queries` and `plan` for that fingerprint; `remediation_snapshots_total{outcome="dry_run"}` goes up. A missing record means the route, the network policy or Alloy (in that order: the Alertmanager log, then `kubectl -n observability logs deploy/remediation`, then Alloy).
+- **Step 25. The kill switch.** Create the ConfigMap, fire the test alert again with a new label value, and expect a decision `skipped` with reason `kill_switch` and nothing else. Delete the ConfigMap. Optionally, switch to `active` for one test with a pull request to `main`, as in [Switch to active for a session, and back](remediation.md#switch-to-active-for-a-session-and-back) (the ApplicationSet tracks `main`; a hand edit of the Deployment is put back by self-heal): expect `starting` with `mode=active` in the new pod's log, fire the test alert with a new label value, and expect `done` or `partial` with the reads listed. Then merge the revert, refresh the Application, and expect `mode=dry-run` again before the teardown. The teardown (step 15) removes the label `platform.example/remediation` with the others.
+
+### Other checks (first time)
+
+- **Step 26. A `rollout restart` survives Argo CD.** The [secrets runbook](secrets.md#rotation) restarts the consumers of a rotated Secret with `kubectl rollout restart`, which adds the annotation `kubectl.kubernetes.io/restartedAt` to the pod template. Restart one service and see whether self-heal takes it back:
+
+    ```bash
+    kubectl --context <EKS_CONTEXT> -n shop rollout restart deployment/payments
+    kubectl --context <EKS_CONTEXT> -n shop rollout status deployment/payments
+    sleep 300
+    kubectl --context <EKS_CONTEXT> -n shop get deployment payments -o jsonpath='{.spec.template.metadata.annotations}{"\n"}'
+    kubectl --context <EKS_CONTEXT> -n argocd get application apps-payments-in-cluster
+    ```
+
+    Expected: the restart completes, five minutes later the annotation `kubectl.kubernetes.io/restartedAt` is still on the template, and the Application is `Synced` and `Healthy`. If the annotation is gone or the Application shows `OutOfSync`, self-heal reverts a restart: the rotation steps need the pod deletion that the secrets runbook gives instead, and the finding goes in that runbook.

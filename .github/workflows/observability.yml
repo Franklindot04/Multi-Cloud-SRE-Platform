@@ -8,8 +8,12 @@ on:
       - "deploy/helm/service/**"
       - "deploy/helm/tests/**"
       - "deploy/helm/values/gateway*"
+      # The remediation chart takes its image from images.yaml; its route is checked against the catalogue and its RBAC against the ADR.
+      - "deploy/helm/values/images.yaml"
       - "docs/runbooks/alerts.md"
       - "docs/runbooks/progressive-delivery.md"
+      - "docs/remediation/catalogue.md"
+      - "docs/adr/0030-automated-remediation.md"
       - "scripts/**"
       - ".yamllint.yaml"
       - ".github/workflows/observability.yml"

@@ -87,6 +87,8 @@ In the data profile, orders and payments each run a Job (`orders-migrate`, `paym
 ## Roll back
 
 1. **Image or chart change:** revert the commit that changed `images.yaml` or the chart and let Argo CD sync, or in the UI choose the previous revision's **Rollback** for the Application (disable automated sync first, otherwise self-heal re-applies Git). The Deployment does a normal rolling update back.
+
+   **The gateway as a Rollout** (data profile with progressive delivery) does not roll back like a Deployment. A revert of a release that has completed is a new revision to Argo Rollouts, so it goes through the canary steps again (25 percent, 5 minutes, 50 percent, 5 minutes) with the analysis running, about ten minutes in all. Only a revert made while the release is still in its steps goes straight back, because the stable ReplicaSet is still there. If the analysis itself is the problem (Prometheus down or unreachable, so every measurement errors or is inconclusive), the revert is held up the same way. Promote the reverted revision past its steps and analysis, or abort the bad release first, with the commands in [Promote, abort, retry and roll back](progressive-delivery.md#promote-abort-retry-and-roll-back). Both change only the Rollout's status, which Argo CD leaves alone.
 2. **Schema:** migrations are forward-only. A rollback of the application is safe because schema changes are expand-then-contract; a bad migration is corrected by a new migration.
 3. **Stop everything:** remove the `platform.example/apps` label by running the bootstrap script without `--enable-apps`; the ApplicationSets delete the Applications and their resources. Data in PostgreSQL stays.
 

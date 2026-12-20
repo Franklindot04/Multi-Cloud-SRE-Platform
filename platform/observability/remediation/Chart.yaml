@@ -1,0 +1,8 @@
+apiVersion: v2
+name: remediation
+description: Read-only diagnostics for platform alerts, fed by an Alertmanager webhook (ADR-0030)
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+annotations:
+  platform/clouds: "aws,gcp"

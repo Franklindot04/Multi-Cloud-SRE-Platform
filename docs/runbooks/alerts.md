@@ -56,8 +56,10 @@ The four burn-rate alerts exist for each of the three objectives: `gateway-avail
 
 ```bash
 kubectl --context <CTX> -n shop get pods
-kubectl --context <CTX> -n shop logs deployment/gateway --tail=50
+kubectl --context <CTX> -n shop logs -l app.kubernetes.io/name=gateway --prefix --tail=50
 ```
+
+The label selector works whether the gateway is a Deployment or, in the data profile with progressive delivery, a Rollout ([progressive delivery runbook](progressive-delivery.md)); `deployment/gateway` exists only in the first case.
 
 Which status? In Prometheus: `sum by (status) (rate(http_requests_total{service="gateway", status=~"5.."}[5m]))`. 502 and 504 point at orders or payments: `kubectl --context <CTX> -n shop port-forward svc/orders 8081:8081`, then `curl -s localhost:8081/readyz` names the failing check (`postgres`, `payments`). A 500 from orders with a ready PostgreSQL is a bug: read the orders log.
 
@@ -79,7 +81,7 @@ Which status? In Prometheus: `sum by (status) (rate(http_requests_total{service=
 - The orders or payments pods were restarted or are `Pending` after a node loss: `kubectl --context <CTX> -n shop get pods`.
 - A bad rollout. `kubectl --context <CTX> -n argocd get applications | grep apps-` and the revision of the last sync.
 - RabbitMQ unreachable (notifier): see [notifier-broker-disconnected](#notifier-broker-disconnected).
-- A fault injection left on (`FAULT_INJECTION_ENABLED`) in a service: `kubectl --context <CTX> -n shop get deployment gateway -o yaml | grep -A1 FAULT`.
+- A fault injection left on (`FAULT_INJECTION_ENABLED`) in a service: `kubectl --context <CTX> -n shop get pods -l app.kubernetes.io/name=gateway -o yaml | grep -A1 FAULT` (the pods, so it works for the gateway Rollout too; put the service's name in the label).
 
 **Do first.** Find which service is failing (steps above) and make it work again: wait for the node and the database if it is a replacement, restart a stuck pod, or roll back the last release ([Roll back](service-deployment.md#roll-back)). Do not scale or tune anything before you know the cause.
 
@@ -186,7 +188,7 @@ The notifier log says `rabbitmq session ended, reconnecting` and the error. The 
 
 ### outbox-backlog
 
-**What it means.** The oldest order event in the orders outbox table has waited more than 5 minutes to be published (`outbox_oldest_unpublished_age_seconds`), for 10 minutes. Orders writes an event with the order change and a relay publishes it to RabbitMQ; the relay is not keeping up or cannot publish. The notifier receives nothing, so the notification objective shows no failures.
+**What it means.** The oldest order event in the orders outbox table has waited more than 5 minutes to be published (`outbox_oldest_unpublished_age_seconds`), for 10 minutes. Every orders replica reports the same table-wide value, so the alert takes the largest and fires once, with the labels `namespace` and `job` and no pod. Orders writes an event with the order change and a relay publishes it to RabbitMQ; the relay is not keeping up or cannot publish. The notifier receives nothing, so the notification objective shows no failures.
 
 **User impact.** Orders are created and paid as normal. The notifications for them are late. Events are not lost: they stay in the table and are published in order when the relay works again.
 
@@ -304,6 +306,104 @@ The Cluster status shows the primary, the ready instances and the phase (for exa
 **Escalate** if the database has no primary for 15 minutes, or if the status says the cluster cannot recover a replica.
 
 **Recovered when.** `kubectl -n data get cluster.postgresql.cnpg.io platform-pg` shows `Cluster in healthy state` with all instances ready.
+
+## Alerts for the platform's machinery
+
+These four are tickets: a container that keeps crashing, Argo CD not applying what is in Git, and Alertmanager not delivering. None of them means that users are failing now; when they are, the SLO alerts and `ServiceTargetDown` page as well. They are defined in [`platform-rules.yaml`](../../platform/observability/monitors/templates/platform-rules.yaml) and tested in [`platform-rules.test.yaml`](../../platform/observability/monitors/tests/platform-rules.test.yaml). The Argo CD alerts read the metrics of the application controller, which the monitors chart scrapes with a PodMonitor (`gitops.argocd` in its values).
+
+### pod-crash-looping
+
+**What it means.** A container in one of the namespaces the platform deploys into (`shop`, `data`, `observability`, `argocd`, `argo-rollouts`, `kyverno`, `external-secrets`, `cnpg-system`, `rabbitmq-system`, `cert-manager`, `external-dns`) has been in `CrashLoopBackOff` for 15 minutes (`kube_pod_container_status_waiting_reason`). The labels `namespace`, `pod` and `container` say which. It starts, exits, and the kubelet waits longer before each restart, up to five minutes.
+
+**User impact.** Usually none yet: the services have two replicas, and the controllers tolerate a restart. A crash loop of the only ready pod of a service also fires `ServiceTargetDown`, which pages.
+
+**Confirm it.**
+
+```bash
+kubectl --context <CTX> -n <namespace> get pod <pod>
+kubectl --context <CTX> -n <namespace> logs <pod> -c <container> --previous --tail=100
+kubectl --context <CTX> -n <namespace> describe pod <pod>
+```
+
+`--previous` is the log of the container that crashed; the current one has only just started. `describe` shows the last state (`Exit Code`, `Reason: OOMKilled` or `Error`) and the events. The Logs dashboard has the earlier lines, which outlive the pod.
+
+**Likely causes on this platform.** A release with a bug or a missing setting (the first restart is right after a sync); a Secret that is not there yet or has the wrong key (a service started before its ExternalSecret or copy Job made it); a memory limit too small (`OOMKilled`); a dependency it checks at start and exits on (PostgreSQL, RabbitMQ); a read-only root filesystem the image writes to.
+
+**Do first.** Read the previous log and the last state. A bad release: roll it back ([Roll back](service-deployment.md#roll-back)). A missing Secret: see the [secrets runbook](secrets.md#read-an-externalsecret-error). `OOMKilled`: raise the limit in the values in Git, not by hand (Argo CD puts a hand edit back). Do not delete the pod to "fix" it: the new one crashes the same way, and the previous log is gone with it.
+
+**Escalate** if a controller of the platform (Argo CD, the Prometheus Operator, CloudNativePG, Kyverno) is the one crashing: what it manages is not reconciled while it is down.
+
+**Recovered when.** The container stays `Running` with the restart count no longer going up, and the alert clears about five minutes later (the expression looks back five minutes).
+
+### argo-cd-sync-failed
+
+**What it means.** A sync of an Argo CD Application ended `Failed` or `Error` in the last 30 minutes (`argocd_app_sync_total` with `phase` `Failed` or `Error`, not counting dry runs). The label `name` is the Application. Part of what is in Git was not applied. The alert stays for the 30 minutes after the failure even if a later sync succeeded, because the counter cannot say that; check the Application before working on it.
+
+**User impact.** None by itself: what ran before the sync keeps running. A release, a fix or a policy in that revision is not in the cluster.
+
+**Confirm it.**
+
+```bash
+kubectl --context <CTX> -n argocd get application <name>
+kubectl --context <CTX> -n argocd get application <name> -o jsonpath='{.status.operationState.phase}{"\n"}{.status.operationState.message}{"\n"}'
+```
+
+The message names the resource that failed and why. In the UI, the Application's **Sync status** panel shows the same, with the result of each resource. The operation state is replaced by the next sync, so read it before you retry.
+
+**Likely causes on this platform.** A manifest the API server rejects (a field the CRD of the installed version does not know, an immutable field changed, such as a selector); a Kyverno policy in Enforce that denies it (Audit only warns); a CRD not installed yet because its Application has a later sync wave or did not sync; the AppProject does not allow the kind or the namespace; a hook Job that failed.
+
+**Do first.** Read the message. Fix the manifest in Git: a revert of the commit is the quickest. A resource rejected for an immutable field must be deleted and recreated, which Argo CD does only with `Replace=true`; decide that on purpose, not as a retry. See the [Argo CD runbook](argocd.md).
+
+**Escalate** if the Application is one of the platform's own (observability, data, security) and the failure keeps a dependency from being applied.
+
+**Recovered when.** The next sync is `Succeeded`, the Application is `Synced`, and the alert clears 30 minutes after the last failure.
+
+### argo-cd-application-unhealthy
+
+**What it means.** An Argo CD Application has been `OutOfSync` or `Degraded` for 30 minutes (`argocd_app_info`). Every Application here syncs automatically, so `OutOfSync` that long means Git is not being applied, and `Degraded` means a resource it manages reports a failure. The label `name` says which; the alert does not say which of the two, because a move from one to the other should not reset it.
+
+**User impact.** Depends on the Application. `Degraded` for the gateway Rollout is an aborted canary (`RolloutAborted` fires too), with the stable version still serving. `Degraded` for a database or the broker affects the services that use it.
+
+**Confirm it.**
+
+```bash
+kubectl --context <CTX> -n argocd get application <name> -o jsonpath='{.status.sync.status} {.status.health.status}{"\n"}{.status.health.message}{"\n"}'
+kubectl --context <CTX> -n argocd get application <name> -o jsonpath='{range .status.resources[?(@.health.status!="Healthy")]}{.kind}/{.name} {.health.status} {.status}{"\n"}{end}'
+```
+
+The second command lists the resources that are not healthy or not in sync.
+
+**Likely causes on this platform.** A sync that keeps failing (`argo-cd-sync-failed` fires as well); a field the cluster changes after the apply that Git does not have, so the diff never closes (an operator default, a mutating webhook); a pod that does not become ready (a Deployment past its progress deadline is `Degraded`); an aborted canary; a PersistentVolumeClaim that does not bind.
+
+**Do first.** For `OutOfSync`, open the diff in the UI (**App diff**) and see which field differs; a field the cluster sets belongs in `ignoreDifferences` of the ApplicationSet, in Git. For `Degraded`, go to the resource that is not healthy and its own runbook section (`pods-pending`, `pod-crash-looping`, the [progressive delivery](progressive-delivery.md#alerts) sections).
+
+**Escalate** if a platform Application stays `Degraded` and the cause is in a chart you do not own.
+
+**Recovered when.** The Application is `Synced` and not `Degraded`, and the alert clears after the next evaluation.
+
+### alertmanager-notifications-failing
+
+**What it means.** Alertmanager has failed to deliver notifications to an integration for 15 minutes (`alertmanager_notifications_failed_total`). The label `integration` says which kind (`webhook`, `email`, and so on). Today the only integration with a target is the webhook of the remediation service, where that runs ([remediation runbook](remediation.md)); the `page` and `ticket` receivers are empty, so they cannot fail.
+
+**User impact.** None directly. Alerts routed to that integration are not arriving: with the remediation webhook, no snapshots are recorded.
+
+**Confirm it.**
+
+```bash
+kubectl --context <CTX> -n observability logs alertmanager-kube-prometheus-stack-alertmanager-0 -c alertmanager --tail=100 | grep -i notify
+```
+
+The log names the receiver, the integration and the error. In Prometheus: `sum by (integration, reason) (rate(alertmanager_notifications_failed_total[15m]))`.
+
+**Likely causes on this platform.** The remediation service is down or not ready (`pod-crash-looping` or its pod `Pending`); a network policy change that blocks Alertmanager from the receiver; later, with a real receiver, a wrong or expired credential or an outage of the outside service.
+
+**Do first.** Fix the receiver, not Alertmanager. For the remediation webhook: check its pod and the policy `alertmanager → remediation:8080` ([network policy runbook](network-policies.md)). Alertmanager retries each notification on its own, so nothing has to be resent.
+
+**Escalate** when a people receiver exists and this alert concerns it.
+
+**Recovered when.** The failure rate is 0 for a few minutes and the alert clears.
+
+**Known limit: Alertmanager cannot reliably alert about itself.** This alert is delivered by the same Alertmanager. It reaches someone only when the failing integration is not the one that carries it, and not at all when Alertmanager is down, its pod is `Pending`, or its configuration is broken. With no people receiver yet ([ADR-0023](../adr/0023-slos-and-alerting.md)), it is visible only in the Prometheus and Alertmanager UIs. The standard answer is a dead man's switch: an alert that always fires (`Watchdog`, `expr: vector(1)`), routed with a short `repeat_interval` to a heartbeat service outside the cluster that expects it every few minutes and pages a person, by its own path, when it stops. That needs an outside service and its credential in Parameter Store, both of which come with the decision on routing alerts to people, and it is not in place.
 
 ## Alerts for progressive delivery
 

@@ -9,6 +9,8 @@ A small order-processing system that gives the platform realistic workloads to o
 | [`payments`](payments) | Java (Spring Boot) | 8082 | **Simulated** payment authorization with strict idempotency |
 | [`notifier`](notifier) | Go | 8083 | Records the notifications that would be sent; delivers nothing |
 
+Also built here, but not one of the sample services: [`remediation`](remediation) (Go, a platform component in the `observability` namespace), which records read-only snapshots of the cluster for the assist alerts; see [ADR-0030](../docs/adr/0030-automated-remediation.md). It shares the build, test and image path (`scripts/apps.sh`, the `apps` and `images` workflows) and is deployed by its own chart in `platform/observability/remediation`.
+
 By default storage is in memory behind a repository interface in every service, and data is lost on restart. The services can instead use the data layer (PostgreSQL, a Valkey cache and RabbitMQ, defined in [`platform/data`](../platform/data)), selected by environment variables: `STORAGE=memory|postgres` (orders, payments), `CACHE=none|valkey` (orders) and `MESSAGING=http|rabbitmq` (orders, notifier). The defaults are `memory`, `none` and `http`, so nothing changes unless you ask for it. Orders publishes events through a transactional outbox; see [ADR-0015](../docs/adr/0015-service-data-integration.md). Run the whole thing with `make integration-test` or see [local development](../docs/runbooks/local-development.md).
 
 ## Pinned versions
@@ -55,7 +57,7 @@ Python dependencies are locked with hashes in `orders/requirements.txt` (and `re
 | Stage | Image |
 | --- | --- |
 | Go build | `golang:1.27.3-alpine3.23` |
-| Go runtime (gateway, notifier) | `gcr.io/distroless/static-debian13:nonroot` |
+| Go runtime (gateway, notifier, remediation) | `gcr.io/distroless/static-debian13:nonroot` |
 | Python build and runtime (orders) | `python:3.14.9-slim-trixie` |
 | Java build | `maven:3.9.12-eclipse-temurin-25-noble` |
 | Java runtime (payments) | `gcr.io/distroless/java25-debian13:nonroot` |

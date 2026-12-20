@@ -528,7 +528,7 @@ tests:
         values: '0x50'
       - series: 'amqp_connected{job="notifier", instance="10.0.0.3:8083"}'
         values: '1x20 0x40'
-      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", instance="10.0.0.1:8081"}'
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-1", instance="10.0.0.1:8081"}'
         values: '0x20 400x40'
     alert_rule_test:
       # Down from minute 20: the first evaluation that sees it is at 20, and the alert fires 5 minutes later. A target in
@@ -569,8 +569,13 @@ tests:
                 and the notification SLO sees none of them until it reconnects.
               runbook_url: "https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#noti\
                 fier-broker-disconnected"
+      # One replica, above 5 minutes from minute 20: pending until the 10 minutes have passed, then one alert for the table, with
+      # namespace and job and no pod or instance.
       - alertname: OutboxBacklog
         eval_time: 25m
+        exp_alerts: []
+      - alertname: OutboxBacklog
+        eval_time: 29m
         exp_alerts: []
       - alertname: OutboxBacklog
         eval_time: 40m
@@ -579,10 +584,59 @@ tests:
               severity: ticket
               service: orders
               job: orders
-              instance: 10.0.0.1:8081
+              namespace: shop
             exp_annotations:
               summary: "Order events are not leaving the outbox"
               description: >-
                 The oldest unpublished order event is 6m 40s old (for 10 minutes the lag has
                 been above 5 minutes). The notifier receives nothing, so the notification SLO shows no failure.
               runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#outbox-backlog
+
+  # OutboxBacklog with several replicas. Three orders pods report the same age of the one outbox table, as they do: one alert, not
+  # three. A fourth series, from a replica that started late and has not read the table yet, reports 0; the largest value counts.
+  - interval: 1m
+    input_series:
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-1", instance="10.0.0.1:8081"}'
+        values: '400x30'
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-2", instance="10.0.0.4:8081"}'
+        values: '400x30'
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-3", instance="10.0.0.5:8081"}'
+        values: '400x30'
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-4", instance="10.0.0.6:8081"}'
+        values: '0x30'
+    alert_rule_test:
+      - alertname: OutboxBacklog
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: OutboxBacklog
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: orders
+              job: orders
+              namespace: shop
+            exp_annotations:
+              summary: "Order events are not leaving the outbox"
+              description: >-
+                The oldest unpublished order event is 6m 40s old (for 10 minutes the lag has
+                been above 5 minutes). The notifier receives nothing, so the notification SLO shows no failure.
+              runbook_url: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform/blob/main/docs/runbooks/alerts.md#outbox-backlog
+
+  # OutboxBacklog stays quiet while the lag is at or under 5 minutes on every replica, and when it is above for less than 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-1", instance="10.0.0.1:8081"}'
+        values: '300x20 400x8 0x10'
+      - series: 'outbox_oldest_unpublished_age_seconds{job="orders", namespace="shop", pod="orders-2", instance="10.0.0.4:8081"}'
+        values: '300x20 400x8 0x10'
+    alert_rule_test:
+      - alertname: OutboxBacklog
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: OutboxBacklog
+        eval_time: 28m
+        exp_alerts: []
+      - alertname: OutboxBacklog
+        eval_time: 35m
+        exp_alerts: []

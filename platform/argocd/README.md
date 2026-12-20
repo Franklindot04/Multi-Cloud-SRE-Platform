@@ -60,6 +60,7 @@ A cluster is a Secret in the `argocd` namespace. Its **labels** choose which add
 | `platform.example/observability` | `true`, `false` | Deploy the metrics and logging stack from `platform/observability` (default `false`; no volumes, no ingress) |
 | `platform.example/policy` | `true`, `false` | Deploy the Kyverno policy engine from `platform/security` (default `false`; no policies, no volumes, no ingress) |
 | `platform.example/progressive-delivery` | `true`, `false` | Deploy the Argo Rollouts controller from `platform/delivery` (default `false`; the controller, its network policies and its metrics, no dashboard, no volumes, no ingress; the gateway becomes a canary Rollout on the same clusters in the data profile, see [ADR-0028](../../docs/adr/0028-progressive-delivery.md)) |
+| `platform.example/remediation` | `true`, `false` | Deploy the read-only remediation service from `platform/observability/remediation` and route the assist alerts to it (default `false`; needs `platform.example/observability=true`; the same label picks `values-remediation-true.yaml` of the stack, which adds the Alertmanager route; see [ADR-0030](../../docs/adr/0030-automated-remediation.md)) |
 | `platform.example/external-secrets` | `true`, `false` | Deploy the External Secrets Operator and the ClusterSecretStore `aws-parameter-store` from `platform/security` (default `false`; EKS only; no ExternalSecret, no credential, no volumes, no ingress) |
 | `platform.example/apps` | `true`, `false` | Deploy the sample services from `deploy/helm` (default `false`; needs published images) |
 | `platform.example/apps-profile` | `memory`, `data` | Service profile (default `memory`; `data` needs the data layer) |
@@ -107,7 +108,7 @@ The ApplicationSets carry `argocd.argoproj.io/sync-wave` annotations, so the roo
 | 15 | `observability-loki` |
 | 16 | `observability-alloy` (the log collector) |
 | 17 | `observability-network-policies` (default deny and the allow rules for the `observability` namespace; EKS clusters only) |
-| 18 | `policy-kyverno` (the Kyverno policy engine, no policies yet; only on clusters labelled `platform.example/policy=true`), `delivery-argo-rollouts` (the Argo Rollouts controller; the Rollouts themselves come from the gateway chart; only on clusters labelled `platform.example/progressive-delivery=true`) |
+| 18 | `policy-kyverno` (the Kyverno policy engine, no policies yet; only on clusters labelled `platform.example/policy=true`), `delivery-argo-rollouts` (the Argo Rollouts controller; the Rollouts themselves come from the gateway chart; only on clusters labelled `platform.example/progressive-delivery=true`), `observability-remediation` (the read-only remediation service and its Alertmanager route; only on clusters labelled `platform.example/remediation=true`) |
 | 19 | `policy-network-policies` (default deny and the allow rules for the `kyverno` namespace; EKS clusters only), `delivery-network-policies` (the same for the `argo-rollouts` namespace; EKS clusters only) |
 | 20 | `policy-policies` (the Kyverno admission policies for `shop`, in Audit; only on clusters labelled `platform.example/policy=true`), `apps-notifier`, `apps-payments` (only on clusters labelled `platform.example/apps=true`) |
 | 21 | `apps-orders` |

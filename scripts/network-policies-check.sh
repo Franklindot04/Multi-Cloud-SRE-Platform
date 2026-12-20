@@ -95,6 +95,8 @@ helm template observability-monitors "$obs/monitors" --namespace observability >
 helm template loki "$obs/loki" --namespace observability -f "$obs/loki/values.yaml" > "$work/loki.yaml" || status=1
 helm template alloy "$obs/alloy" --namespace observability -f "$obs/alloy/values.yaml" > "$work/alloy.yaml" || status=1
 helm template tempo "$obs/tempo" --namespace observability -f "$obs/tempo/values.yaml" > "$work/tempo.yaml" || status=1
+helm template remediation "$obs/remediation" --namespace observability -f "$obs/remediation/values.yaml" \
+  -f "$obs/remediation/ci/aws-params.yaml" > "$work/remediation.yaml" || status=1
 helm template data-secrets "$data/secrets" --namespace data > "$work/data-secrets.yaml" || status=1
 helm template data-postgres "$data/postgres" --namespace data -f "$data/postgres/values.yaml" -f "$data/postgres/values-standard.yaml" > "$work/postgres.yaml" || status=1
 helm template data-valkey "$data/valkey" --namespace data -f "$data/valkey/values.yaml" -f "$data/valkey/values-standard.yaml" > "$work/valkey.yaml" || status=1
@@ -107,11 +109,11 @@ helm template data-cnpg-operator "$data/cloudnative-pg" --namespace cnpg-system 
 (
   cd "$work"
   cat shop-*.yaml data-policies.yaml observability-policies.yaml kyverno-policies.yaml kyverno.yaml eso-policies.yaml eso.yaml rollouts-policies.yaml rollouts.yaml stack.yaml obs-secrets.yaml collector.yaml monitors.yaml \
-    loki.yaml alloy.yaml tempo.yaml data-secrets.yaml postgres.yaml valkey.yaml cnpg.yaml
+    loki.yaml alloy.yaml tempo.yaml remediation.yaml data-secrets.yaml postgres.yaml valkey.yaml cnpg.yaml
   printf '\n---\n'
   cat "$OLDPWD/$data/rabbitmq-operator/cluster-operator.yml"
 ) > "$work/all.yaml"
-"$py" "$check" policy-labels "all charts" kube-system observability shop data kyverno external-secrets argo-rollouts cnpg-system rabbitmq-system < "$work/all.yaml" || status=1
+"$py" "$check" policy-labels "all charts" kube-system observability shop data kyverno external-secrets argo-rollouts argocd cnpg-system rabbitmq-system < "$work/all.yaml" || status=1
 
 echo "==> flows"
 for svc in gateway orders payments notifier; do
@@ -122,7 +124,7 @@ flows="scripts/tests/fixtures/network-policies/flows.yaml"
 others=("data:$work/data-policies.yaml" "observability:$work/observability-policies.yaml" "kyverno:$work/kyverno-policies.yaml"
   "kyverno:$work/kyverno.yaml" "external-secrets:$work/eso-policies.yaml" "external-secrets:$work/eso.yaml" "argo-rollouts:$work/rollouts-policies.yaml" "argo-rollouts:$work/rollouts.yaml" "observability:$work/stack.yaml"
   "observability:$work/obs-secrets.yaml" "observability:$work/collector.yaml" "observability:$work/loki.yaml"
-  "observability:$work/alloy.yaml" "observability:$work/tempo.yaml" "data:$work/data-secrets.yaml" "data:$work/postgres.yaml"
+  "observability:$work/alloy.yaml" "observability:$work/tempo.yaml" "observability:$work/remediation.yaml" "data:$work/data-secrets.yaml" "data:$work/postgres.yaml"
   "data:$work/valkey.yaml" "cnpg-system:$work/cnpg.yaml" "rabbitmq-system:$work/rabbitmq-operator.yaml")
 cp "$data/rabbitmq-operator/cluster-operator.yml" "$work/rabbitmq-operator.yaml"
 "$py" scripts/network-policy-flows.py --profile data "$flows" \

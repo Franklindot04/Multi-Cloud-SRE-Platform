@@ -113,7 +113,11 @@ jobs:
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo 'labels<<LABELS_END'
             echo "org.opencontainers.image.title=sre-sample-${SERVICE}"
-            echo "org.opencontainers.image.description=Sample order-processing service: ${SERVICE}"
+            if [ "$SERVICE" = remediation ]; then
+              echo "org.opencontainers.image.description=Read-only diagnostics for platform alerts"
+            else
+              echo "org.opencontainers.image.description=Sample order-processing service: ${SERVICE}"
+            fi
             echo "org.opencontainers.image.source=https://github.com/${REPOSITORY}"
             echo "org.opencontainers.image.url=https://github.com/${REPOSITORY}"
             echo "org.opencontainers.image.revision=${COMMIT_SHA}"
@@ -122,7 +126,7 @@ jobs:
             echo 'LABELS_END'
             echo 'build_args<<ARGS_END'
             case "$SERVICE" in
-              gateway | notifier)
+              gateway | notifier | remediation)
                 echo "VERSION=${COMMIT_SHA::7}"
                 echo "COMMIT=${COMMIT_SHA}"
                 ;;
@@ -223,7 +227,11 @@ jobs:
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo 'labels<<LABELS_END'
             echo "org.opencontainers.image.title=sre-sample-${SERVICE}"
-            echo "org.opencontainers.image.description=Sample order-processing service: ${SERVICE}"
+            if [ "$SERVICE" = remediation ]; then
+              echo "org.opencontainers.image.description=Read-only diagnostics for platform alerts"
+            else
+              echo "org.opencontainers.image.description=Sample order-processing service: ${SERVICE}"
+            fi
             echo "org.opencontainers.image.source=https://github.com/${REPOSITORY}"
             echo "org.opencontainers.image.url=https://github.com/${REPOSITORY}"
             echo "org.opencontainers.image.revision=${COMMIT_SHA}"
@@ -232,7 +240,7 @@ jobs:
             echo 'LABELS_END'
             echo 'build_args<<ARGS_END'
             case "$SERVICE" in
-              gateway | notifier)
+              gateway | notifier | remediation)
                 echo "VERSION=${COMMIT_SHA::7}"
                 echo "COMMIT=${COMMIT_SHA}"
                 ;;

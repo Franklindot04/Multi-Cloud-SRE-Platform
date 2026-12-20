@@ -1,0 +1,58 @@
+---
+# Chosen by the observability-stack ApplicationSet for a cluster labelled platform.example/remediation=true, the same label that
+# deploys the remediation service (platform/argocd/apps/101-observability-remediation.yaml). It adds one route and one receiver
+# to the Alertmanager configuration of values.yaml and changes nothing else (docs/adr/0030-automated-remediation.md, "Alert routing").
+#
+# Helm replaces lists instead of merging them, so the routes and receivers of values.yaml are repeated here as they are, after the
+# new ones. scripts/chart-contract-check.py (alertmanager) checks that the render with this file has exactly the routes, receivers,
+# root route and inhibitions of the render without it, plus the remediation route first and the remediation receiver, and that the
+# route matches exactly the assist alerts of docs/remediation/catalogue.md.
+kube-prometheus-stack:
+  alertmanager:
+    config:
+      route:
+        routes:
+          # First, so it sees every alert; continue: true passes each alert on to the routes below, which are unchanged. The alerts
+          # are listed by name (Alertmanager anchors the expression), so a new alert reaches the service only once it has a
+          # catalogue entry and is added here. Every alert is its own notification (group_by "..."), so the service's cooldown
+          # per target sees one target at a time. send_resolved lets it record how long an alert lasted.
+          # The matcher is one line in the rendered configuration: a backslash at the end of a line in a double-quoted YAML
+          # string joins it to the next without a space.
+          - matchers:
+              - "alertname =~ \"SLOBurnRate(PageFast|PageSlow|TicketFast|TicketSlow)|ServiceTargetDown|NotifierBrokerDisconnected|\
+                OutboxBacklog|HpaAtMaxReplicas|PodDisruptionBudgetBlocked|PodsPending|RolloutDegraded|AnalysisRunError|\
+                RolloutsControllerDown|RolloutsControllerNotReconciling|PodCrashLooping|ArgoCDSyncFailed|\
+                ArgoCDApplicationUnhealthy\""
+            receiver: remediation
+            group_by:
+              - "..."
+            group_wait: 30s
+            group_interval: 5m
+            repeat_interval: 24h
+            continue: true
+          # As in values.yaml.
+          - matchers:
+              - severity = "page"
+            receiver: page
+            group_wait: 10s
+            group_interval: 2m
+            repeat_interval: 1h
+          - matchers:
+              - severity = "ticket"
+            receiver: ticket
+            group_wait: 2m
+            group_interval: 15m
+            repeat_interval: 24h
+      receivers:
+        # As in values.yaml: empty, they send nowhere.
+        - name: default
+        - name: page
+        - name: ticket
+        # The remediation service, inside the cluster. The address is a Service name with no token in it, so it is not a secret;
+        # the network policies let only Alertmanager reach that port.
+        - name: remediation
+          webhook_configs:
+            - url: http://remediation.observability.svc.cluster.local:8080/v1/alerts
+              send_resolved: true
+              max_alerts: 0
+              timeout: 10s

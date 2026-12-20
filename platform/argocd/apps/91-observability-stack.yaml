@@ -36,6 +36,9 @@ spec:
           releaseName: kube-prometheus-stack
           valueFiles:
             - values.yaml
+            # The route to the remediation service, only where that service is deployed (the same cluster label as
+            # platform/argocd/apps/101-observability-remediation.yaml); values-remediation-false.yaml changes nothing.
+            - 'values-remediation-{{ default "false" (index .metadata.labels "platform.example/remediation") }}.yaml'
       destination:
         server: '{{ .server }}'
         namespace: observability

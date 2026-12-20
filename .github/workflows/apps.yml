@@ -127,7 +127,7 @@ jobs:
       # Go modules are cached by the toolchain action, keyed on go.sum.
       # SHA pinned to the v7.0.0 release.
       - name: Set up Go
-        if: contains(fromJSON('["gateway","notifier"]'), matrix.service)
+        if: contains(fromJSON('["gateway","notifier","remediation"]'), matrix.service)
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: apps/${{ matrix.service }}/go.mod

@@ -1,0 +1,64 @@
+---
+# The remediation service (apps/remediation): receives the assist alerts of docs/remediation/catalogue.md from
+# Alertmanager and records a read-only snapshot of each as JSON lines on standard output, which Alloy ships to Loki.
+# It changes nothing in the cluster. See docs/adr/0030-automated-remediation.md and docs/runbooks/remediation.md.
+#
+# The image reference comes from deploy/helm/values/images.yaml, the only value file the Application passes (this file
+# is the base under it, so it must not be passed again after it): the registry, the shared tag and digests.remediation.
+# As for the four services (ADR-0016), the digest is appended when it is there; until a release pins it, the reference
+# is the tag alone, which was never published for this image, so the pod cannot pull and does nothing. The Alertmanager
+# route to the service is switched on only with the same cluster label as this Application (platform.example/remediation),
+# and the bootstrap script warns when it is set before the digest is pinned.
+image:
+  registry: ""
+  tag: ""
+  name: remediation
+  pullPolicy: IfNotPresent
+
+# Per-service digests, from images.yaml.
+digests: {}
+
+# off: record every alert and read nothing. dry-run: record what would be read, read nothing. active: read and record
+# the snapshot. The kill switch (a ConfigMap named killSwitch in this namespace, created by hand, never in Git) stops
+# all of them except the records; see the runbook.
+mode: dry-run
+killSwitch: remediation-stop
+
+logLevel: info
+
+ports:
+  # The Alertmanager webhook, POST /v1/alerts. The only port Alertmanager may reach.
+  webhook: 8080
+  # /healthz, /readyz and /metrics. The only port Prometheus may reach.
+  ops: 8081
+
+# The guardrails, passed to the service as environment variables. The service refuses to start on a value out of
+# its range (apps/remediation/README.md lists them).
+settings:
+  API_CALL_TIMEOUT_MS: "3000"
+  SNAPSHOT_BUDGET_MS: "20000"
+  TARGET_COOLDOWN_SECONDS: "1800"
+  ALERT_SNAPSHOTS_PER_HOUR: "6"
+  SNAPSHOTS_PER_MINUTE: "6"
+  SNAPSHOTS_PER_HOUR: "60"
+  QUEUE_SIZE: "32"
+  WORKERS: "2"
+  LIST_LIMIT: "200"
+  MAX_LINE_BYTES: "8192"
+  MAX_SNAPSHOT_BYTES: "65536"
+
+# Below the services (platform/addons/priority-classes): when a node is short of room the observability stack goes first.
+priorityClassName: platform-observability
+
+# Sized like Alertmanager's pod; to be measured on a cluster.
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    cpu: 100m
+    memory: 64Mi
+
+serviceMonitor:
+  enabled: true
+  interval: 30s

@@ -5,7 +5,9 @@
 #   scripts/verify-image.sh SERVICE [DIGEST]
 #   scripts/verify-image.sh all
 #
-# SERVICE is gateway, orders, payments or notifier; "all" checks the four digests in the values file. DIGEST is
+# SERVICE is gateway, orders, payments, notifier or remediation; "all" checks every digest in the values file: the
+# four sample services must have one, and remediation is checked once it has one (it is added to the values file by
+# the first release that publishes it, and until then is reported as not pinned yet). DIGEST is
 # sha256:<64 hex>; without it the digest in deploy/helm/values/images.yaml is used (the one a cluster would
 # pull). The image checked is ghcr.io/franklindot04/<service>@<digest>: always a digest, never a tag.
 #
@@ -29,7 +31,9 @@
 #   VALUES_FILE          values file for the default digest (default deploy/helm/values/images.yaml)
 set -euo pipefail
 
-SERVICES="gateway orders payments notifier"
+SERVICES="gateway orders payments notifier remediation"
+# Services that "all" checks only when the values file pins them.
+OPTIONAL_SERVICES="remediation"
 REGISTRY="${IMAGE_REGISTRY:-ghcr.io/franklindot04}"
 REPOSITORY="${SIGNER_REPOSITORY:-Franklindot04/Multi-Cloud-SRE-Platform}"
 VALUES="${VALUES_FILE:-deploy/helm/values/images.yaml}"
@@ -69,12 +73,12 @@ done
 
 [ -n "$SERVICE" ] || {
   usage >&2
-  die "a service name is required (gateway, orders, payments, notifier or all)"
+  die "a service name is required (gateway, orders, payments, notifier, remediation or all)"
 }
 if [ "$SERVICE" != "all" ]; then
   case " $SERVICES " in
     *" $SERVICE "*) ;;
-    *) die "unknown service '$SERVICE' (gateway, orders, payments, notifier or all)" ;;
+    *) die "unknown service '$SERVICE' (gateway, orders, payments, notifier, remediation or all)" ;;
   esac
 fi
 [ "$SERVICE" != "all" ] || [ -z "$DIGEST" ] || die "a digest cannot be combined with 'all'; every digest comes from $VALUES"
@@ -135,6 +139,14 @@ plan=""
 for s in $targets; do
   d="$DIGEST"
   [ -n "$d" ] || d="$(digest_in_values "$s")"
+  if [ -z "$d" ] && [ "$SERVICE" = "all" ]; then
+    case " $OPTIONAL_SERVICES " in
+      *" $s "*)
+        printf '%s: no digest in %s yet; not checked\n' "$s" "$VALUES"
+        continue
+        ;;
+    esac
+  fi
   [ -n "$d" ] || die "no digest for $s in $VALUES; pass one as the second argument"
   plan="${plan}${s} ${d}
 "

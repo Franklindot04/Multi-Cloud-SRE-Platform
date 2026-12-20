@@ -75,10 +75,22 @@ delivery:
     namespace: argo-rollouts
     interval: 30s
 
+# The Argo CD application controller (platform/argocd/install, v3.5.6) serves the Application metrics (argocd_app_info,
+# argocd_app_sync_total) on the container port "metrics" (8082). The chart makes no Service for it by default, so a PodMonitor here
+# scrapes the pod in the argocd namespace. The Argo CD chart's own network policy already admits the port from any namespace; the
+# egress from Prometheus is in platform/observability/network-policies.
+gitops:
+  argocd:
+    enabled: true
+    namespace: argocd
+    interval: 30s
+
 # Service level objectives for the order flow: recording rules for the error ratio over several windows, and
-# multi-window burn-rate alerts (docs/adr/0023-slos-and-alerting.md). Prometheus evaluates them. There is no
-# Alertmanager in this profile yet, so an alert is visible in the Prometheus UI and delivered nowhere. The default
-# retention of Prometheus is two days, so the 3d and 30d windows are computed over what is there until it is raised.
+# multi-window burn-rate alerts (docs/adr/0023-slos-and-alerting.md). Prometheus evaluates them and sends them to
+# Alertmanager (kube-prometheus-stack values), whose page and ticket receivers are empty: an alert is visible in the
+# Prometheus and Alertmanager UIs and reaches no person yet. Where the remediation service runs, the assist alerts also go
+# to it (docs/adr/0030-automated-remediation.md). The default retention of Prometheus is two days, so the 3d and 30d
+# windows are computed over what is there until it is raised.
 slo:
   enabled: true
   # The low-traffic guard. An alert also needs enough events in its long window that the burn-rate threshold means at
@@ -200,3 +212,33 @@ scaling:
     for: 10m
   postgresInstances:
     for: 10m
+
+# Alerts for the platform's own machinery (templates/platform-rules.yaml): crash loops, Argo CD and Alertmanager. All tickets.
+platform:
+  enabled: true
+  crashLoop:
+    for: 15m
+    # The namespaces the platform deploys into (the destinations of the ApplicationSets in platform/argocd/apps). kube-system is
+    # the cloud's, not the platform's.
+    namespaces:
+      - shop
+      - data
+      - observability
+      - argocd
+      - argo-rollouts
+      - kyverno
+      - external-secrets
+      - cnpg-system
+      - rabbitmq-system
+      - cert-manager
+      - external-dns
+  argocd:
+    # How far back a failed sync counts.
+    syncFailedWindow: 30m
+    syncFailed:
+      for: 5m
+    # Long enough for a bootstrap that walks the sync waves and for the canary of the gateway, which is Progressing meanwhile.
+    unhealthy:
+      for: 30m
+  alertmanager:
+    for: 15m

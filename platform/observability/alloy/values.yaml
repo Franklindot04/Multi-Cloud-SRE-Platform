@@ -1,5 +1,6 @@
 ---
-# Grafana Alloy as the log collector for the shop and data namespaces. It reads pod logs through the Kubernetes API
+# Grafana Alloy as the log collector for the shop and data namespaces, and for the one pod of the remediation service in
+# observability, whose log lines are its records (docs/adr/0030-automated-remediation.md). It reads pod logs through the Kubernetes API
 # (loki.source.kubernetes), so it needs no hostPath mount, no node access and no privilege, which is what the restricted
 # Pod Security level of the observability namespace allows. The price is that the API server serves every log stream,
 # which is fine for a few small services and is one more reason to keep the namespace list short.
@@ -89,7 +90,7 @@ alloy:
     configMap:
       create: true
       content: |
-        // Pods of the two namespaces that hold the sample services and the data layer. Nothing else is collected.
+        // Pods of the two namespaces that hold the sample services and the data layer.
         discovery.kubernetes "pods" {
           role = "pod"
 
@@ -98,11 +99,26 @@ alloy:
           }
         }
 
+        // The remediation service, and nothing else of the observability namespace: its log lines are the records of what
+        // it decided and the snapshots it took. Selected by label, so no other pod of the namespace is read.
+        discovery.kubernetes "remediation" {
+          role = "pod"
+
+          namespaces {
+            names = ["observability"]
+          }
+
+          selectors {
+            role  = "pod"
+            label = "app.kubernetes.io/name=remediation"
+          }
+        }
+
         // The only labels that become Loki labels: namespace, pod, container, and the app name of the pod. The app
         // name is also kept as "service", the label the services' own metrics use. Pods without the label (for
         // example the PostgreSQL instances) simply have no app label. Fields inside a log line never become labels.
         discovery.relabel "pods" {
-          targets = discovery.kubernetes.pods.targets
+          targets = array.concat(discovery.kubernetes.pods.targets, discovery.kubernetes.remediation.targets)
 
           rule {
             source_labels = ["__meta_kubernetes_namespace"]

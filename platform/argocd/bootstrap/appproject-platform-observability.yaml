@@ -37,8 +37,9 @@ spec:
     - group: ""
       kind: PersistentVolumeClaim
     # Only for the Alertmanager configuration: the Prometheus Operator reads it from a Secret, which the stack chart
-    # renders from the routing in kube-prometheus-stack/values.yaml. It holds routes and empty receivers and no
-    # credential; scripts/chart-contract-check.py (alertmanager) fails if a receiver is not empty. The Grafana admin
+    # renders from the routing in kube-prometheus-stack/values.yaml. It holds routes, empty receivers and, where the
+    # remediation service runs, its in-cluster webhook address, and no credential; scripts/chart-contract-check.py
+    # (alertmanager) fails on any other receiver that is not empty. The Grafana admin
     # password is not affected: it is generated in the cluster by a Job and is not a manifest in Git.
     - group: ""
       kind: Secret

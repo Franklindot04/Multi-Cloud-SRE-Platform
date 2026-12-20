@@ -177,7 +177,7 @@ case "$*" in
     fi
     echo secret/cluster-in-cluster
     ;;
-  "-n argocd label secret cluster-in-cluster platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery-")
+  "-n argocd label secret cluster-in-cluster platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery- platform.example/remediation-")
     mark labels-removed
     echo "secret/cluster-in-cluster unlabeled"
     ;;

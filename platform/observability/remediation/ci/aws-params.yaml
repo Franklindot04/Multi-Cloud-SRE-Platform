@@ -1,0 +1,6 @@
+---
+# Stand-in for deploy/helm/values/images.yaml, which the Application passes on a cluster: a registry and tag in the
+# same form, and no remediation digest, as before the first release pins one.
+image:
+  registry: ghcr.io/example
+  tag: "0000000000000000000000000000000000000000"

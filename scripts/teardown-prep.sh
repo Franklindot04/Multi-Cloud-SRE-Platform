@@ -542,7 +542,7 @@ warn_chaos_leftovers
 step "Remove the cluster Secret labels, so the ApplicationSets stop recreating Applications"
 if k -n "$ARGO_NS" get secret "$CLUSTER_SECRET" -o name > /dev/null 2>&1; then
   # A trailing '-' deletes the label key. Absent labels are reported by kubectl and are not an error.
-  run k -n "$ARGO_NS" label secret "$CLUSTER_SECRET" platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery-
+  run k -n "$ARGO_NS" label secret "$CLUSTER_SECRET" platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery- platform.example/remediation-
 else
   fail "Secret $ARGO_NS/$CLUSTER_SECRET not found in context '$CONTEXT'. Is this the Argo CD hub cluster?"
 fi

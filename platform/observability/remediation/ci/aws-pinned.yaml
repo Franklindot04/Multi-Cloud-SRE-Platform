@@ -1,0 +1,4 @@
+---
+# The render once a release has pinned the digest (an example digest).
+digests:
+  remediation: "sha256:0000000000000000000000000000000000000000000000000000000000000000"

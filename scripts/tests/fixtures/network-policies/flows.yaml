@@ -24,6 +24,7 @@ namespaces:
   kyverno: {}
   external-secrets: {}
   argo-rollouts: {}
+  argocd: {}
 
 # Namespaces whose pods must all be isolated for ingress and egress (they have policies).
 enforced: [shop, data, observability, kyverno, external-secrets, argo-rollouts]
@@ -138,6 +139,9 @@ pods:
   - name: observability/observability-secrets-generator
     labels: {batch.kubernetes.io/job-name: observability-secrets-generator}
     source: the Job of platform/observability/secrets
+  - name: observability/remediation
+    labels: {app.kubernetes.io/name: remediation, app.kubernetes.io/instance: remediation}
+    source: the Deployment of platform/observability/remediation (rendered by the check)
   - name: observability/stray
     labels: {app: stray}
     source: a workload added to the namespace later, with no policy of its own; only the default deny holds it
@@ -190,6 +194,15 @@ pods:
     labels: {app: stray}
     source: a workload added to the namespace later, with no policy of its own; only the default deny holds it
 
+  - name: argocd/argocd-application-controller
+    labels: {app.kubernetes.io/name: argocd-application-controller, app.kubernetes.io/instance: argocd}
+    source: >-
+      the controller StatefulSet of the Argo CD chart (platform/argocd/install, installed by scripts/bootstrap-argocd.sh, not by an
+      ApplicationSet); argocd is not enforced here, its policies come with the Argo CD chart
+  - name: argocd/argocd-server
+    labels: {app.kubernetes.io/name: argocd-server, app.kubernetes.io/instance: argocd}
+    source: the API server Deployment of the Argo CD chart
+
 # Short names for the flows below.
 names:
   gateway: shop/gateway
@@ -220,6 +233,7 @@ names:
   alloy: observability/alloy
   tempo: observability/tempo
   obs-secrets-job: observability/observability-secrets-generator
+  remediation: observability/remediation
   obs-stray: observability/stray
   kyverno-admission: kyverno/kyverno-admission-controller
   kyverno-background: kyverno/kyverno-background-controller
@@ -233,6 +247,8 @@ names:
   eso-stray: external-secrets/stray
   rollouts-controller: argo-rollouts/argo-rollouts
   rollouts-stray: argo-rollouts/stray
+  argocd-controller: argocd/argocd-application-controller
+  argocd-server: argocd/argocd-server
 
 # Flows. A row says that "from" (one name or a list) opens a connection to "to" (one name or a list) on each of "ports"
 # (protocol TCP unless it says otherwise), and that it is expected to be allowed or denied. "profiles" is the values profile
@@ -240,7 +256,7 @@ names:
 flows:
   # --- DNS: every pod of the three namespaces may ask the cluster DNS, over UDP and TCP ---
   - from: [gateway, orders, payments, notifier, postgres, postgres-2, valkey, rabbitmq, data-secrets-job, pg-gate-job, prometheus,
-           alertmanager, prometheus-operator, grafana, ksm, collector, loki, alloy, tempo, obs-secrets-job]
+           alertmanager, prometheus-operator, grafana, ksm, collector, loki, alloy, tempo, obs-secrets-job, remediation]
     to: coredns
     ports: [53]
     protocol: UDP
@@ -347,7 +363,7 @@ flows:
 
   # --- the Kubernetes API server and the nodes (addresses inside the VPC range) ---
   - from: [postgres, postgres-2, rabbitmq, data-secrets-job, pg-gate-job,
-           prometheus, prometheus-operator, ksm, grafana, alloy, obs-secrets-job]
+           prometheus, prometheus-operator, ksm, grafana, alloy, obs-secrets-job, remediation]
     to: api-server
     port: 443
     expect: allow
@@ -383,6 +399,8 @@ flows:
   - {from: grafana, to: alertmanager, port: 9093, expect: allow, via: service, note: the Alertmanager data source}
   - {from: alloy, to: loki, port: 3100, expect: allow, via: service, note: logs are pushed to Loki}
   - {from: collector, to: tempo, port: 4317, expect: allow, via: service, note: traces are exported to Tempo}
+  - {from: alertmanager, to: remediation, port: 8080, expect: allow, via: service, note: the remediation webhook}
+  - {from: prometheus, to: remediation, port: 8081, expect: allow, via: pod, note: remediation metrics}
 
   # --- denied: the services reach only what they use ---
   - from: gateway
@@ -546,8 +564,29 @@ flows:
     to: [prometheus, grafana, loki, tempo, collector, ksm, postgres, orders]
     ports: [9090, 3000, 3100, 3200, 4317, 8080, 5432, 8081]
     expect: deny
-    note: Alertmanager has no receiver and no egress
-  - {from: alertmanager, to: [internet, api-server, api-server-eni], ports: [443], expect: deny, note: Alertmanager sends nothing anywhere}
+    note: Alertmanager sends only to the remediation service
+  - {from: alertmanager, to: [internet, api-server, api-server-eni], ports: [443], expect: deny, note: nothing leaves the namespace}
+  - {from: alertmanager, to: remediation, port: 8081, expect: deny, note: Alertmanager reaches the webhook port only}
+
+  # --- denied: the remediation service reaches DNS and the API, and only Alertmanager and Prometheus reach it ---
+  - from: remediation
+    to: [prometheus, loki, grafana, alertmanager, tempo, collector]
+    ports: [9090, 3100, 3000, 9093, 3200, 4317]
+    expect: deny
+    note: the service reads neither Prometheus nor Loki; its snapshots hold queries for a person to run
+  - from: remediation
+    to: [gateway, orders, notifier, postgres, rabbitmq]
+    ports: [8080, 8081, 8083, 5432, 5672]
+    expect: deny
+    note: the service reads object state from the API, never from the workloads
+  - {from: remediation, to: [internet, vpc-client, kubelet, api-server-eni], port: 443, expect: deny, note: no node, nothing outside}
+  - from: [grafana, prometheus, loki, collector, gateway, orders, obs-stray]
+    to: remediation
+    port: 8080
+    expect: deny
+    note: only Alertmanager posts alerts to the service
+  - {from: [grafana, alertmanager, gateway], to: remediation, port: 8081, expect: deny, note: only Prometheus reads the metrics port}
+  - {from: [internet, vpc-client], to: remediation, ports: [8080, 8081], expect: deny, note: nothing from outside the cluster reaches it}
   - from: [loki, tempo, ksm]
     to: [grafana, prometheus, alertmanager]
     ports: [3000, 9090, 9093]
@@ -950,3 +989,29 @@ flows:
     expect: allow
     via: [service, pod]
     note: the DNS rule covers every pod of the namespace, so a new pod can resolve names
+
+  # --- argocd: Prometheus scrapes the application controller for the Application metrics ---
+  - from: prometheus
+    to: argocd-controller
+    port: 8082
+    expect: allow
+    via: pod
+    note: the Application metrics (argocd_app_info, argocd_app_sync_total) for the platform alerts
+  - from: prometheus
+    to: argocd-controller
+    ports: [8080, 8083, 6379]
+    expect: deny
+    via: pod
+    note: only the metrics port of the controller
+  - from: prometheus
+    to: argocd-server
+    ports: [8080, 8083]
+    expect: deny
+    via: pod
+    note: the API server and its metrics are not scraped
+  - from: [grafana, loki, alertmanager, remediation, obs-stray]
+    to: argocd-controller
+    port: 8082
+    expect: deny
+    via: pod
+    note: Prometheus is the only pod of the observability namespace that reaches the controller

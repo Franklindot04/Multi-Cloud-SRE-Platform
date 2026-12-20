@@ -145,7 +145,10 @@ spec:
               and the notification SLO sees none of them until it reconnects.
             runbook_url: {{ .Values.slo.runbookUrl }}#notifier-broker-disconnected
         - alert: OutboxBacklog
-          expr: outbox_oldest_unpublished_age_seconds{job="orders"} > 300
+          # Every orders replica reads the same outbox table and reports the same age, so the series are aggregated: one alert
+          # for the table, not one per replica. namespace and job are kept for the runbook and the remediation snapshot (which
+          # reads the orders pods by label and needs no pod name); the pod and instance labels are dropped on purpose.
+          expr: max by (namespace, job) (outbox_oldest_unpublished_age_seconds{job="orders"}) > 300
           for: 10m
           labels:
             severity: ticket

@@ -17,10 +17,10 @@
 #   --dry-run            show the diff and change nothing
 #   -h, --help           show this help
 #
-# Services: gateway, orders, payments, notifier. Exit status: 0 success, 2 bad arguments or file.
+# Services: gateway, orders, payments, notifier, remediation. Exit status: 0 success, 2 bad arguments or file.
 set -euo pipefail
 
-SERVICES="gateway orders payments notifier"
+SERVICES="gateway orders payments notifier remediation"
 FILE="deploy/helm/values/images.yaml"
 TAG=""
 DRY_RUN=0

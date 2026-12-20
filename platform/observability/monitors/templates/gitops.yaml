@@ -1,0 +1,30 @@
+{{- if .Values.gitops.argocd.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: argocd-application-controller
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: argocd-monitor
+    app.kubernetes.io/part-of: observability
+  annotations:
+    # The CRD comes from the kube-prometheus-stack Application, which may not have synced yet.
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ .Values.gitops.argocd.namespace }}
+  # The Argo CD chart creates no Service for the controller's metrics unless asked, so the pod is scraped directly, as the
+  # PostgreSQL instances are.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: argocd-application-controller
+      app.kubernetes.io/instance: argocd
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      # The Application metrics carry the namespace of the Application in the label "namespace". Without honorLabels Prometheus would
+      # rename it to exported_namespace. Here both are argocd, but a query should not depend on that.
+      honorLabels: true
+      interval: {{ .Values.gitops.argocd.interval }}
+{{- end }}

@@ -38,7 +38,7 @@ kubectl --context <EKS_CONTEXT> -n argocd get applications | grep observability-
 | `observability-stack-*` | Prometheus Operator and its CRDs, Prometheus, Grafana, kube-state-metrics | 11 |
 | `observability-tempo-*` | Tempo (single binary, `emptyDir`, 24 hours of retention) | 11 |
 | `observability-collector-*` | the OpenTelemetry Collector and its `ServiceMonitor` | 12 |
-| `observability-monitors-*` | monitors for the four services, PostgreSQL and RabbitMQ, Loki, Alloy and Tempo, and the SLO rules ([ADR-0023](../adr/0023-slos-and-alerting.md)) | 13 |
+| `observability-monitors-*` | monitors for the four services, PostgreSQL and RabbitMQ, Loki, Alloy and Tempo, Kyverno, the External Secrets Operator, Argo Rollouts and the Argo CD application controller, the SLO rules ([ADR-0023](../adr/0023-slos-and-alerting.md)) and the scaling, delivery and platform alerts | 13 |
 | `observability-dashboards-*` | the six dashboards, as ConfigMaps | 14 |
 | `observability-loki-*` | Loki (single binary, `emptyDir`, 48 hours of retention) | 15 |
 | `observability-alloy-*` | Alloy, the log collector | 16 |
@@ -237,7 +237,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:4318/v1/traces
 
 ## Alerts
 
-The SLO rules and the alerts of the platform are evaluated by Prometheus (they are the `PrometheusRule` named `slo` in the [monitors chart](../../platform/observability/monitors)) and sent to an Alertmanager in the same namespace: one replica, state in an `emptyDir`, no ingress. What the alerts mean and what to do about each is in the [alert runbook](alerts.md); the reasoning is in [ADR-0023](../adr/0023-slos-and-alerting.md).
+The SLO rules and the alerts of the platform are evaluated by Prometheus (they are the `PrometheusRule`s `slo`, `scaling`, `delivery` and `platform` in the [monitors chart](../../platform/observability/monitors)) and sent to an Alertmanager in the same namespace: one replica, state in an `emptyDir`, no ingress. What the alerts mean and what to do about each is in the [alert runbook](alerts.md); the reasoning is in [ADR-0023](../adr/0023-slos-and-alerting.md).
 
 **Nothing leaves the cluster.** There is no real notification channel and no secret in the repository, so the receivers `page`, `ticket` and `default` are empty: they take an alert and send it nowhere. An alert is visible in the Alertmanager UI, in the Prometheus Alerts page and on the `SLOs` dashboard, and that is all. The routing tree is: severity `page` to `page`, severity `ticket` to `ticket`, anything else to `default`, grouped by `alertname`, `slo` and `service`; a page alert hides the ticket alerts of the same `slo` and `service`, and `ServiceTargetDown` hides the burn-rate alerts of the same `service`.
 

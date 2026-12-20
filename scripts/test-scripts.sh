@@ -113,6 +113,10 @@ rejects "a short digest is rejected" "$work/images.yaml" --tag "$tag" --digest "
 rejects "an upper-case digest is rejected" "$work/images.yaml" --tag "$tag" --digest "gateway=sha256:$(printf 'A%.0s' $(seq 64))"
 rejects "a digest without the algorithm is rejected" "$work/images.yaml" --tag "$tag" --digest "gateway=$(printf 'a%.0s' $(seq 64))"
 rejects "an unknown service is rejected" "$work/images.yaml" --tag "$tag" --digest "frontend=$d1"
+fresh
+"$update" --file "$work/images.yaml" --tag "$tag" --digest "remediation=$d1" --digest "gateway=$d2" > /dev/null
+check "a remediation digest is written after the four services" test "$(grep -n 'gateway:' "$work/images.yaml" | cut -d: -f1)" -lt "$(grep -n 'remediation:' "$work/images.yaml" | cut -d: -f1)"
+fresh
 rejects "a digest without a service is rejected" "$work/images.yaml" --tag "$tag" --digest "$d1"
 rejects "a service given twice is rejected" "$work/images.yaml" --tag "$tag" --digest "gateway=$d1" --digest "gateway=$d2"
 rejects "an unknown option is rejected" "$work/images.yaml" --tag "$tag" --force
@@ -138,11 +142,12 @@ check "a gateway change affects only the gateway" test "$(run_changed 'apps/gate
 check "two services are listed in the fixed order" test "$(run_changed 'apps/payments/pom.xml apps/gateway/main.go' "${shared[@]}" | head -1)" = 'services=["gateway","payments"]'
 check "docs do not affect any service" test "$(run_changed 'docs/adr/README.md README.md' "${shared[@]}" | tail -1)" = 'any=false'
 check "an empty change affects nothing" test "$(run_changed '' "${shared[@]}" | head -1)" = 'services=[]'
-check "a shared script affects every service" test "$(run_changed 'scripts/apps.sh' "${shared[@]}" | head -1)" = 'services=["gateway","orders","payments","notifier"]'
-check "the workflow itself affects every service" test "$(run_changed '.github/workflows/apps.yml' "${shared[@]}" | head -1)" = 'services=["gateway","orders","payments","notifier"]'
+check "a shared script affects every service" test "$(run_changed 'scripts/apps.sh' "${shared[@]}" | head -1)" = 'services=["gateway","orders","payments","notifier","remediation"]'
+check "the workflow itself affects every service" test "$(run_changed '.github/workflows/apps.yml' "${shared[@]}" | head -1)" = 'services=["gateway","orders","payments","notifier","remediation"]'
+check "a remediation change affects only the remediation service" test "$(run_changed 'apps/remediation/internal/guard/guard.go' "${shared[@]}" | head -1)" = 'services=["remediation"]'
 check "a directory prefix matches files below it" test "$(run_changed 'apps/data/init.sh' "${shared[@]}" | tail -1)" = 'any=true'
 check "a similarly named path is not a prefix match" test "$(run_changed 'apps/database/x' "${shared[@]}" | tail -1)" = 'any=false'
-check "--all forces every service" test "$(run_changed 'README.md' --all | head -1)" = 'services=["gateway","orders","payments","notifier"]'
+check "--all forces every service" test "$(run_changed 'README.md' --all | head -1)" = 'services=["gateway","orders","payments","notifier","remediation"]'
 check "paths with .. are ignored" test "$(run_changed 'apps/gateway/../orders/x' "${shared[@]}" | tail -1)" = 'any=false'
 check "a leading ./ is accepted" test "$(run_changed './apps/orders/x.py' "${shared[@]}" | head -1)" = 'services=["orders"]'
 check "an unknown option is rejected" test "$(run_changed 'x' --bogus > /dev/null 2>&1; echo $?)" = 2
@@ -176,7 +181,7 @@ new_cluster
 touch "$state/mq-survives"
 run_teardown --context test-cluster --region eu-north-1 --timeout 5
 check "the happy path exits 0" test "$rc" -eq 0
-check "it removes the label keys, not sets them to false" grep -q 'label secret cluster-in-cluster platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery-$' "$state/kubectl.log"
+check "it removes the label keys, not sets them to false" grep -q 'label secret cluster-in-cluster platform.example/apps- platform.example/data- platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery- platform.example/remediation-$' "$state/kubectl.log"
 check "labels come before the Cluster deletion" test "$(line_of 'label secret')" -lt "$(line_of 'delete cluster.postgresql')"
 check "the Cluster is deleted before the RabbitmqCluster" test "$(line_of 'delete cluster.postgresql')" -lt "$(line_of 'delete rabbitmqcluster')"
 check "the surviving StatefulSet is deleted after the RabbitmqCluster" test "$(line_of 'delete rabbitmqcluster')" -lt "$(line_of 'delete statefulset')"
@@ -419,7 +424,7 @@ run_teardown --context test-cluster --region eu-north-1 --timeout 5
 check "with Kyverno policies and webhooks the run exits 0" test "$rc" -eq 0
 check "the steps are numbered 1 to 16" grep -q -e '^\[1/16\]' -e '^\[16/16\]' "$work/tdout"
 check "the step for Kyverno is the third" grep -q '^\[3/16\] Delete the Kyverno policies and webhook configurations' "$work/tdout"
-check "the cluster Secret label of the policy engine is removed with the others" grep -q 'platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery-$' "$state/kubectl.log"
+check "the cluster Secret label of the policy engine is removed with the others" grep -q 'platform.example/observability- platform.example/policy- platform.example/external-secrets- platform.example/progressive-delivery- platform.example/remediation-$' "$state/kubectl.log"
 check "every kind of Kyverno policy is deleted: ClusterPolicy, Policy, ValidatingPolicy and ImageValidatingPolicy" test "$(grep -c -e 'delete clusterpolicies.kyverno.io --all --wait=true' -e 'delete policies.kyverno.io --all -A --wait=true' -e 'delete validatingpolicies.policies.kyverno.io --all --wait=true' -e 'delete imagevalidatingpolicies.policies.kyverno.io --all --wait=true' "$state/kubectl.log")" = 4
 check "the two Kyverno webhook configurations are deleted by name" test "$(grep -c -e 'delete validatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-resource-validating-webhook-cfg ' -e 'delete mutatingwebhookconfiguration.admissionregistration.k8s.io/kyverno-policy-mutating-webhook-cfg ' "$state/kubectl.log")" = 2
 check "no other webhook configuration is deleted" test "$(grep ' delete ' "$state/kubectl.log" | grep -c -e 'cert-manager-webhook' -e 'aws-load-balancer-webhook')" = 0
@@ -438,7 +443,7 @@ touch "$state/eso-objects" "$state/eso-webhooks"
 run_teardown --context test-cluster --region eu-north-1 --timeout 5
 check "with External Secrets objects and webhooks the run exits 0" test "$rc" -eq 0
 check "the step for External Secrets is the fourth, after Kyverno's" grep -q '^\[4/16\] Delete the External Secrets objects and webhook configurations' "$work/tdout"
-check "the label of the operator is removed with the others, in the first step" grep -q 'label secret cluster-in-cluster .* platform.example/progressive-delivery-$' "$state/kubectl.log"
+check "the label of the operator is removed with the others, in the first step" grep -q 'label secret cluster-in-cluster .* platform.example/external-secrets- .*platform.example/remediation-$' "$state/kubectl.log"
 check "every kind is deleted: ExternalSecret and SecretStore in every namespace, ClusterExternalSecret and ClusterSecretStore" test "$(grep -c -e 'delete externalsecrets.external-secrets.io --all -A --wait=true' -e 'delete secretstores.external-secrets.io --all -A --wait=true' -e 'delete clusterexternalsecrets.external-secrets.io --all --wait=true' -e 'delete clustersecretstores.external-secrets.io --all --wait=true' "$state/kubectl.log")" = 4
 check "the ExternalSecrets go before the stores" test "$(line_of 'delete externalsecrets.external-secrets.io')" -lt "$(line_of 'delete clustersecretstores.external-secrets.io')" -a "$(line_of 'delete externalsecrets.external-secrets.io')" -lt "$(line_of 'delete secretstores.external-secrets.io')"
 check "the two webhook configurations are deleted by name" test "$(grep -c -e 'delete validatingwebhookconfiguration.admissionregistration.k8s.io/secretstore-validate ' -e 'delete validatingwebhookconfiguration.admissionregistration.k8s.io/externalsecret-validate ' "$state/kubectl.log")" = 2
@@ -931,6 +936,22 @@ check "all verifies the four images" test "$rc" -eq 0 -a "$(grep -c '^PASS  [a-z
 check "all makes twelve cosign calls" test "$(wc -l < "$state/cosign.log" | tr -d ' ')" = 12
 check "all uses each image's digest from the values file" test "$(grep -c -e "orders@$vd_orders" -e "payments@$vd_payments" -e "notifier@$vd_notifier" -e "gateway@$vd_gateway" "$state/cosign.log")" = 12
 check "all says 4 of 4" grep -q '^PASS: 4 of 4 image(s) verified' "$work/vout"
+check "the remediation image, whose digest is not pinned yet, is named and not checked" grep -q "^remediation: no digest in $work/values.yaml yet; not checked" "$work/vout"
+
+new_cluster
+vd_remediation="sha256:$(printf '5%.0s' $(seq 64))"
+cp "$work/values.yaml" "$work/values-four.yaml"
+printf '  remediation: "%s"\n' "$vd_remediation" >> "$work/values.yaml"
+run_verify all
+check "once its digest is pinned, all verifies five images" test "$rc" -eq 0 -a "$(grep -c '^PASS  [a-z]*$' "$work/vout")" = 5
+check "and uses the remediation digest" test "$(grep -c "remediation@$vd_remediation" "$state/cosign.log")" = 3
+new_cluster
+run_verify remediation
+check "the remediation image can be verified on its own" test "$rc" -eq 0 -a "$(grep -c '^PASS  remediation$' "$work/vout")" = 1
+cp "$work/values-four.yaml" "$work/values.yaml"
+new_cluster
+run_verify remediation
+check "verifying the remediation image alone without a digest fails" test "$rc" -ne 0
 
 new_cluster
 touch "$state/no-signature"
@@ -1066,7 +1087,7 @@ check "and says how to reach Grafana" test "$(sed -n '/--enable-observability/,/
 
 # The label the script writes must be the one the ApplicationSets select on, or the flag deploys nothing.
 check "every observability ApplicationSet selects the label the flag sets" test "$(grep -l 'platform.example/observability: "true"' platform/argocd/apps/9*-observability-*.yaml | wc -l | tr -d ' ')" = 9
-check "no other ApplicationSet selects it" test "$(grep -l 'platform.example/observability' platform/argocd/apps/*.yaml | grep -vc -e '/9[0-9]-observability-' -e '/83-apps-gateway')" = 0
+check "no other ApplicationSet selects it" test "$(grep -l 'platform.example/observability' platform/argocd/apps/*.yaml | grep -vc -e '/9[0-9]-observability-' -e '/101-observability-remediation' -e '/83-apps-gateway')" = 0
 
 run_bootstrap
 check "the policy engine is off by default" grep -q '"platform.example/policy": "false"' "$work/bout"
@@ -1146,6 +1167,41 @@ check "and what it asks for" test "$(sed -n '/--enable-progressive-delivery/,/^ 
 check "the two ApplicationSets of the controller select the label the flag sets" test "$(grep -l 'platform.example/progressive-delivery: "true"' platform/argocd/apps/99-delivery-argo-rollouts.yaml platform/argocd/apps/100-delivery-network-policies.yaml | wc -l | tr -d ' ')" = 2
 check "no other ApplicationSet selects it" test "$(grep -l 'platform.example/progressive-delivery:' platform/argocd/apps/*.yaml | grep -vc -e '/99-delivery-' -e '/100-delivery-' -e '/83-apps-gateway')" = 0
 
+echo "bootstrap-argocd.sh --enable-remediation"
+
+rem_images="$work/rem-images"
+mkdir -p "$rem_images"
+printf 'digests:\n  gateway: "sha256:%s"\n' "$(printf '1%.0s' $(seq 64))" > "$rem_images/unpinned.yaml"
+printf 'digests:\n  gateway: "sha256:%s"\n  remediation: "sha256:%s"\n' "$(printf '1%.0s' $(seq 64))" "$(printf '2%.0s' $(seq 64))" > "$rem_images/pinned.yaml"
+run_bootstrap
+check "remediation is off by default" grep -q '"platform.example/remediation": "false"' "$work/bout"
+check "and nothing says it is enabled or warns about its digest" test "$(grep -c -e 'remediation enabled' -e 'no remediation digest' "$work/bout")" = 0
+run_bootstrap --enable-remediation
+check "the flag needs --enable-observability" test "$rc" -eq 1 -a "$(grep -c 'error: --enable-remediation needs --enable-observability' "$work/bout")" = 1
+check "and the refusal writes no Secret" test "$(grep -c 'platform.example/remediation' "$work/bout")" = 0
+IMAGES_FILE="$rem_images/unpinned.yaml" run_bootstrap --enable-remediation --enable-observability
+check "with observability the flag exits 0" test "$rc" -eq 0
+check "it sets the label to true, once, next to observability" test "$(grep -c -e '"platform.example/remediation": "true"' -e '"platform.example/observability": "true"' "$work/bout")" = 2
+check "the output says what the flag deploys, what it asks for and that it starts in dry-run" grep -q 'remediation enabled: the remediation service (one replica, requests 10m CPU and 32Mi of memory, mode dry-run) in the observability namespace' "$work/bout"
+check "and how to stop it" grep -q 'stop it with the ConfigMap remediation-stop; see docs/runbooks/remediation.md' "$work/bout"
+check "without a pinned digest it warns that the pod cannot pull, naming the file" grep -q "warning: no remediation digest in $rem_images/unpinned.yaml yet: the pod cannot pull its image" "$work/bout"
+check "the warning does not stop the run" grep -q '\[dry-run\] kubectl --context test-context apply' "$work/bout"
+IMAGES_FILE="$rem_images/pinned.yaml" run_bootstrap --enable-remediation --enable-observability
+check "with a pinned digest there is no warning" test "$rc" -eq 0 -a "$(grep -c 'no remediation digest' "$work/bout")" = 0
+IMAGES_FILE="$rem_images/absent.yaml" run_bootstrap --enable-remediation --enable-observability
+check "a missing images file warns too" test "$rc" -eq 0 -a "$(grep -c 'no remediation digest' "$work/bout")" = 1
+check "the dry run with the flag called no tool" test ! -e "$stubs/calls.log"
+run_bootstrap --enable-remediation extra
+check "the flag takes no value" test "$rc" -eq 1 -a "$(grep -c 'unknown argument: extra' "$work/bout")" = 1
+"$bootstrap" --help > "$work/bout" 2>&1
+sed -n '/--enable-remediation/,/^  --enable-apps/p' "$work/bout" | tr '\n' ' ' | tr -s ' ' > "$work/rem-help"
+check "the help lists the flag, what it needs and what it asks for" test "$(grep -o -e 'needs --enable-observability' -e 'Requests 10m CPU and 32Mi' -e 'Starts in dry-run mode' "$work/rem-help" | wc -l | tr -d ' ')" = 3
+check "and that the digest must be pinned first" test "$(sed -n '/--enable-remediation/,/^  --enable-apps/p' "$work/bout" | grep -c 'digest must be pinned')" = 1
+check "the remediation ApplicationSet selects the label the flag sets, with observability" test "$(grep -c -e 'platform.example/remediation: "true"' -e 'platform.example/observability: "true"' platform/argocd/apps/101-observability-remediation.yaml)" = 2
+check "the stack ApplicationSet picks its Alertmanager file by the same label, off by default" grep -q "values-remediation-{{ default \"false\" (index .metadata.labels \"platform.example/remediation\") }}.yaml" platform/argocd/apps/91-observability-stack.yaml
+check "both files the label can pick exist" test -f platform/observability/kube-prometheus-stack/values-remediation-true.yaml -a -f platform/observability/kube-prometheus-stack/values-remediation-false.yaml
+check "no other ApplicationSet uses the label" test "$(grep -l 'platform.example/remediation' platform/argocd/apps/*.yaml | grep -vc -e '/101-observability-remediation' -e '/91-observability-stack')" = 0
+
 echo "chart-contract-check.py (observability checks)"
 
 contract_py="$(./scripts/python-with-yaml.sh)" || contract_py=""
@@ -1215,7 +1271,7 @@ else
   check "data sources without Alertmanager fail" test "$rc" -eq 1
   check "and the missing uid is named" grep -q 'no data source with the uid alertmanager' "$work/cout"
   contract "$obs/alloy-ok.yaml" alloy t
-  check "an Alloy that reads the API for two namespaces and stores the level as metadata passes" test "$rc" -eq 0
+  check "an Alloy that reads the API for two namespaces and the remediation pod and stores the level as metadata passes" test "$rc" -eq 0
   contract "$obs/alloy-bad.yaml" alloy t
   check "an Alloy that reads files from the node, makes labels and reads Secrets fails" test "$rc" -eq 1
   check "the file source is named" grep -q 'loki.source.file reads files or CRDs from the node' "$work/cout"
@@ -1223,6 +1279,13 @@ else
   check "the label stage is named" grep -q 'stage.labels would turn parts of a log line into labels' "$work/cout"
   check "the extra namespace is named" grep -q 'exactly data, shop (found data, kube-system, shop)' "$work/cout"
   check "the Secret access is named" grep -q 'can read pods, secrets' "$work/cout"
+  sed 's#label = "app.kubernetes.io/name=remediation"#label = "app.kubernetes.io/part-of=observability"#' "$obs/alloy-ok.yaml" > "$work/alloy-wide.yaml"
+  contract "$work/alloy-wide.yaml" alloy t
+  check "an Alloy that reads more of observability than the remediation pod fails" test "$rc" -eq 1
+  check "and the selector is named" grep -q 'the observability namespace may only be read for the pod selected by app.kubernetes.io/name=remediation' "$work/cout"
+  sed '/selectors {/,/}/d' "$obs/alloy-ok.yaml" > "$work/alloy-noselector.yaml"
+  contract "$work/alloy-noselector.yaml" alloy t
+  check "an Alloy that reads all of observability fails" test "$rc" -eq 1 -a "$(grep -c 'may only be read for the pod selected by' "$work/cout")" = 1
 
   contract "$obs/compliant.yaml" ephemeral t
   check "a workload with only an emptyDir is ephemeral" test "$rc" -eq 0
@@ -1404,6 +1467,46 @@ case("noreceiver", edit_config(lambda c: c["receivers"].pop(0)))
 case("inhibit-page", edit_config(lambda c: c["inhibit_rules"].pop(0)))
 case("inhibit-down", edit_config(lambda c: c["inhibit_rules"].pop(1)))
 case("inhibit-equal", edit_config(lambda c: c["inhibit_rules"][0].update(equal=["slo"])))
+
+# The remediation route and receiver (values-remediation-true.yaml of the stack), and one change each to them.
+ASSIST = ("SLOBurnRate(PageFast|PageSlow|TicketFast|TicketSlow)|ServiceTargetDown|NotifierBrokerDisconnected|OutboxBacklog|HpaAtMaxReplicas|"
+          "PodDisruptionBudgetBlocked|PodsPending|RolloutDegraded|AnalysisRunError|RolloutsControllerDown|RolloutsControllerNotReconciling|"
+          "PodCrashLooping|ArgoCDSyncFailed|ArgoCDApplicationUnhealthy")
+URL = "http://remediation.observability.svc.cluster.local:8080/v1/alerts"
+
+
+def remediation(pattern=ASSIST, hook=None, **route):
+    def apply(c):
+        r = {"matchers": ['alertname =~ "{}"'.format(pattern)], "receiver": "remediation", "group_by": ["..."],
+             "group_wait": "30s", "group_interval": "5m", "repeat_interval": "24h", "continue": True}
+        r.update(route)
+        c["route"]["routes"].insert(0, {k: v for k, v in r.items() if v is not None})
+        c["receivers"].append({"name": "remediation", "webhook_configs": [hook or {"url": URL, "send_resolved": True, "max_alerts": 0, "timeout": "10s"}]})
+    return apply
+
+
+def then(*changes):
+    def apply(c):
+        for change in changes:
+            change(c)
+    return apply
+
+
+case("rem-good", edit_config(remediation()))
+case("rem-url", edit_config(remediation(hook={"url": "https://hooks.example.test/remediation", "send_resolved": True})))
+case("rem-auth", edit_config(remediation(hook={"url": URL, "send_resolved": True, "http_config": {"authorization": {"credentials": "x"}}})))
+case("rem-two", edit_config(then(remediation(), lambda c: c["receivers"][-1]["webhook_configs"].append({"url": URL, "send_resolved": True}))))
+case("rem-resolved", edit_config(remediation(hook={"url": URL, "send_resolved": False})))
+case("rem-missing", edit_config(remediation(pattern=ASSIST.replace("|PodsPending", ""))))
+case("rem-never", edit_config(remediation(pattern=ASSIST + "|PostgresInstancesNotReady")))
+case("rem-pattern", edit_config(remediation(pattern=ASSIST.replace("SLOBurnRate(PageFast|PageSlow|TicketFast|TicketSlow)", "SLOBurnRate.*"))))
+case("rem-continue", edit_config(remediation(**{"continue": None})))
+case("rem-groupby", edit_config(remediation(group_by=["alertname"])))
+case("rem-last", edit_config(then(remediation(), lambda c: c["route"]["routes"].append(c["route"]["routes"].pop(0)))))
+case("rem-other-continue", edit_config(then(remediation(), lambda c: c["route"]["routes"][1].update({"continue": True}))))
+case("rem-noreceiver", edit_config(then(remediation(), lambda c: c["receivers"].pop())))
+case("rem-extra-receiver", edit_config(then(remediation(), lambda c: c["receivers"].append({"name": "chat"}))))
+case("rem-changed", edit_config(then(remediation(), lambda c: c["route"]["routes"][2].update(repeat_interval="48h"))))
 for name, docs in cases.items():
     yaml.safe_dump_all(docs, open("{}/{}.yaml".format(out, name), "w", encoding="utf-8"), sort_keys=False)
 AMPY
@@ -1433,6 +1536,102 @@ AMPY
   am_fails inhibit-page "the inhibition from ['severity = \"page\"'] to ['severity = \"ticket\"'] on ['slo', 'service'] is missing" "a missing page-hides-ticket inhibition is named"
   am_fails inhibit-down "the inhibition from ['alertname = \"ServiceTargetDown\"'] to ['alertname =~ \"SLOBurnRate.*\"'] on ['service'] is missing" "a missing target-down inhibition is named"
   am_fails inhibit-equal "the inhibition from ['severity = \"page\"'] to ['severity = \"ticket\"'] on ['slo', 'service'] is missing" "an inhibition on too few labels is named"
+
+  # The remediation receiver and route (docs/adr/0030-automated-remediation.md): allowed in exactly one shape.
+  contract "$am/rem-good.yaml" alertmanager t
+  check "the remediation receiver and its route first, matching the 17 assist alerts with continue, pass" test "$rc" -eq 0
+  contract "$am/rem-good.yaml" alertmanager-remediation t "$am/good.yaml"
+  check "and the configuration is otherwise the one without them" test "$rc" -eq 0
+  contract "$am/good.yaml" alertmanager-remediation t "$am/good.yaml"
+  check "the configuration without them fails the remediation comparison" test "$rc" -eq 1 -a "$(grep -c 'the first route does not send to the receiver remediation' "$work/cout")" = 1
+  am_fails rem-url "the remediation webhook must post to $(printf 'http://remediation.observability.svc.cluster.local:8080/v1/alerts') (it posts to https://hooks.example.test/remediation)" "a remediation webhook to another address is named"
+  am_fails rem-auth "the remediation webhook may only set max_alerts, send_resolved, timeout, url (it also sets http_config)" "credentials on the remediation webhook are refused"
+  am_fails rem-two "the receiver remediation must have exactly one webhook (it has 2)" "a second remediation webhook is refused"
+  am_fails rem-resolved "the remediation webhook must send resolved notifications" "a remediation webhook without resolved notifications is named"
+  am_fails rem-missing "the remediation route misses assist alerts of the catalogue: PodsPending" "an assist alert missing from the route is named"
+  am_fails rem-never "the remediation route matches alerts that are not assist in the catalogue: PostgresInstancesNotReady" "a never alert in the route is named"
+  am_fails rem-pattern "the remediation matcher must list alert names, not a pattern that could match others" "a wildcard in the route is refused"
+  am_fails rem-continue "the remediation route must have continue: true" "a remediation route without continue is named"
+  am_fails rem-groupby "the remediation route must group by \"...\"" "a remediation route that groups alerts is named"
+  am_fails rem-last "exactly one route may send to the receiver remediation, and it must be the first (found at [2])" "a remediation route that is not first is named"
+  am_fails rem-other-continue "only the remediation route may have continue: true (route 0 with receiver page has it)" "continue on another route is refused"
+  am_fails rem-noreceiver "a route sends to the receiver remediation, which is not defined" "a route to a missing remediation receiver is named"
+  am_fails rem-extra-receiver "receivers other than default, page, ticket and remediation: chat" "another receiver is refused"
+  contract "$am/rem-changed.yaml" alertmanager-remediation t "$am/good.yaml"
+  check "the remediation file changing another route fails the comparison, naming the route section" test "$rc" -eq 1 -a "$(grep -c 'route differs from the render without values-remediation-true.yaml' "$work/cout")" = 1
+fi
+
+echo "chart-contract-check.py (remediation RBAC)"
+
+if [ -z "$contract_py" ]; then
+  echo "  skip  no Python with PyYAML found (installing yamllint provides it)"
+else
+  rb="$work/rbac-cases"
+  rm -rf "$rb"
+  mkdir -p "$rb"
+  adr=docs/adr/0030-automated-remediation.md
+  # The good case is the committed render of the RBAC of platform/observability/remediation; each bad case changes one thing.
+  "$contract_py" - "$obs/remediation-rbac-ok.yaml" "$rb" << 'RBPY'
+import copy
+import sys
+
+import yaml
+
+src, out = sys.argv[1], sys.argv[2]
+base = list(yaml.safe_load_all(open(src, encoding="utf-8")))
+
+
+def of(docs, kind):
+    return next(d for d in docs if d["kind"] == kind)
+
+
+cases = {}
+
+
+def case(name, change):
+    docs = copy.deepcopy(base)
+    change(docs)
+    cases[name] = docs
+
+
+case("good", lambda d: None)
+case("watch", lambda d: of(d, "ClusterRole")["rules"][0]["verbs"].append("watch"))
+case("secrets", lambda d: of(d, "ClusterRole")["rules"][0]["resources"].append("secrets"))
+case("logs", lambda d: of(d, "ClusterRole")["rules"].append({"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}))
+case("patch", lambda d: of(d, "ClusterRole")["rules"][2].update(verbs=["get", "list", "patch"]))
+case("missing", lambda d: of(d, "ClusterRole")["rules"].pop())
+case("anyname", lambda d: of(d, "Role")["rules"][0].pop("resourceNames"))
+case("extra-role", lambda d: d.append({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "more", "namespace": "observability"},
+                                       "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}]}))
+case("subject", lambda d: of(d, "ClusterRoleBinding")["subjects"][0].update(name="default"))
+case("roleref", lambda d: of(d, "RoleBinding")["roleRef"].update(kind="ClusterRole", name="view"))
+case("urls", lambda d: of(d, "ClusterRole")["rules"].append({"nonResourceURLs": ["/metrics"], "verbs": ["get"]}))
+case("account", lambda d: of(d, "Deployment")["spec"]["template"]["spec"].update(serviceAccountName="default"))
+for name, docs in cases.items():
+    yaml.safe_dump_all(docs, open("{}/{}.yaml".format(out, name), "w", encoding="utf-8"), sort_keys=False)
+RBPY
+
+  rb_fails() {
+    # rb_fails CASE MESSAGE LABEL: the case fails and the output names the problem.
+    contract "$rb/$1.yaml" remediation-rbac t "$adr"
+    if [ "$rc" -eq 1 ] && grep -qF -- "$2" "$work/cout"; then ok "$3"; else bad "$3 (exit $rc)"; fi
+  }
+  contract "$rb/good.yaml" remediation-rbac t "$adr"
+  check "the RBAC of the remediation chart is the RBAC of the ADR" test "$rc" -eq 0
+  rb_fails watch "ClusterRole remediation-read grants the verb watch on pods (core API group), which the ADR does not" "an extra verb is named with its resource"
+  rb_fails secrets "ClusterRole remediation-read grants the verb get on secrets (core API group), which the ADR does not" "read access to Secrets is named"
+  rb_fails logs "ClusterRole remediation-read grants the verb get on pods/log (core API group), which the ADR does not" "read access to logs is named"
+  rb_fails patch "ClusterRole remediation-read grants the verb patch on deployments in the API group apps, which the ADR does not" "a write verb is named"
+  rb_fails missing "ClusterRole remediation-read lacks the verb get on externalsecrets in the API group external-secrets.io that the ADR grants" "a missing resource is named"
+  rb_fails anyname "Role remediation-kill-switch grants the verb get on configmaps (core API group), which the ADR does not" "the kill-switch Role on every ConfigMap is named"
+  rb_fails extra-role "renders Role more (namespace observability), which the ADR does not have" "an extra Role is named"
+  rb_fails subject "ClusterRoleBinding remediation-read binds" "a binding to another account is named"
+  rb_fails roleref "RoleBinding remediation-kill-switch refers to" "a binding to another role is named"
+  rb_fails urls "ClusterRole remediation-read grants non-resource URLs" "non-resource URLs are named"
+  rb_fails account "Deployment/remediation runs as default, not the ADR's service account" "a Deployment under another account is named"
+  printf '# The RBAC\n\nNo block here.\n' > "$rb/no-adr.md"
+  contract "$rb/good.yaml" remediation-rbac t "$rb/no-adr.md"
+  check "an ADR without the RBAC block fails, naming the heading" test "$rc" -eq 1 -a "$(grep -c 'no RBAC yaml block under' "$work/cout")" = 1
 fi
 
 echo "chart-contract-check.py (SLO rules)"
@@ -3097,6 +3296,39 @@ elif how.startswith("delivery-"):
                 d["spec"]["groups"][0]["rules"].append(dict(alert("RolloutAborted"), alert="Unknown"))
     else:
         sys.exit("unknown mutation " + how)
+elif how.startswith("platform-"):
+    group = next(g for d in docs if d["kind"] == "PrometheusRule" and d["metadata"]["name"] == "platform" for g in d["spec"]["groups"])
+
+    def alert(name):
+        return next(r for r in group["rules"] if r["alert"] == name)
+
+    def podmonitor():
+        return next(d for d in docs if d["kind"] == "PodMonitor" and d["metadata"]["name"] == "argocd-application-controller")
+
+    if how == "platform-page":
+        alert("PodCrashLooping")["labels"]["severity"] = "page"
+    elif how == "platform-short-for":
+        alert("ArgoCDApplicationUnhealthy")["for"] = "10m"
+    elif how == "platform-wrong-anchor":
+        alert("ArgoCDSyncFailed")["annotations"]["runbook_url"] = "https://example.test/docs/runbooks/alerts.md#argo-cd-application-unhealthy"
+    elif how == "platform-other-metric":
+        alert("ArgoCDApplicationUnhealthy")["expr"] = 'argocd_app_health{namespace="argocd", health_status="Degraded"} == 1'
+    elif how == "platform-no-namespace":
+        alert("PodCrashLooping")["expr"] = 'kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} >= 1'
+    elif how == "platform-no-description":
+        del alert("AlertmanagerNotificationsFailing")["annotations"]["description"]
+    elif how == "platform-drop":
+        group["rules"] = [r for r in group["rules"] if r["alert"] != "AlertmanagerNotificationsFailing"]
+    elif how == "platform-extra":
+        group["rules"].append(dict(alert("PodCrashLooping"), alert="Unknown"))
+    elif how == "platform-no-podmonitor":
+        docs[:] = [d for d in docs if not (d["kind"] == "PodMonitor" and d["metadata"]["name"] == "argocd-application-controller")]
+    elif how == "platform-podmonitor-port":
+        podmonitor()["spec"]["podMetricsEndpoints"][0]["port"] = "http"
+    elif how == "platform-podmonitor-namespaces":
+        podmonitor()["spec"]["namespaceSelector"] = {"any": True}
+    else:
+        sys.exit("unknown mutation " + how)
 else:
     sys.exit("unknown mutation " + how)
 yaml.safe_dump_all(docs, open(dst, "w", encoding="utf-8"), sort_keys=False)
@@ -3157,6 +3389,19 @@ PMPY
   pm_fails "$pm/monitors.yaml" delivery-drop "the alert AnalysisRunError is missing" "a missing delivery alert is named" delivery-rules t "$dr"
   pm_fails "$pm/monitors.yaml" delivery-extra "the alert Unknown is not one the check knows" "an alert the check does not know is named" delivery-rules t "$dr"
   check "the ServiceMonitor of the controller keeps the namespace label of the rollouts (honorLabels), which every delivery alert selects on" test "$(awk '/^kind: ServiceMonitor/,0' "$pm/monitors.yaml" | sed -n '/name: argo-rollouts$/,/^---/p' | grep -c 'honorLabels: true')" = 1
+  contract "$pm/monitors.yaml" platform-rules t docs/runbooks/alerts.md
+  check "the four platform alerts are tickets, wait long enough, use their own metrics, select a namespace and link to their headings, and Argo CD is scraped" test "$rc" -eq 0
+  pm_fails "$pm/monitors.yaml" platform-page "PodCrashLooping must have severity ticket" "a platform alert that pages is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-short-for "ArgoCDApplicationUnhealthy waits 10m and must wait at least 30m" "a platform alert with a short wait is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-wrong-anchor "ArgoCDSyncFailed points at #argo-cd-application-unhealthy, and should point at #argo-cd-sync-failed" "a runbook link to the heading of another alert is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-other-metric "ArgoCDApplicationUnhealthy uses the metrics ['argocd_app_health'] and should use ['argocd_app_info']" "a metric Argo CD does not expose is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-no-namespace "PodCrashLooping does not select a namespace" "a crash loop alert on every namespace is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-no-description "AlertmanagerNotificationsFailing has no description" "an alert without a description is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-drop "the alert AlertmanagerNotificationsFailing is missing" "a missing platform alert is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-extra "the alert Unknown is not one the check knows" "a platform alert the check does not know is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-no-podmonitor "the Argo CD alerts need one PodMonitor for the application controller, found 0" "Argo CD alerts with nothing scraping Argo CD are named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-podmonitor-port "must scrape the port metrics, not ['http']" "a PodMonitor on another port is named" platform-rules t docs/runbooks/alerts.md
+  pm_fails "$pm/monitors.yaml" platform-podmonitor-namespaces "must select the argocd namespace only" "a PodMonitor over every namespace is named" platform-rules t docs/runbooks/alerts.md
   check "the progressive delivery dashboard is one of the dashboards, with the same uid as its file name" test "$(grep -c '"uid": "sre-delivery"' platform/observability/dashboards/files/sre-delivery.json)" = 1
 fi
 

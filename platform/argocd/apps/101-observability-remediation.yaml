@@ -1,0 +1,71 @@
+---
+# The remediation service (platform/observability/remediation, image from apps/remediation): receives the assist alerts from
+# Alertmanager and records a read-only snapshot of each into Loki through its standard output (docs/adr/0030-automated-remediation.md).
+# Wave 18: after the observability stack (waves 10 to 17), whose CRDs its ServiceMonitor needs, and after the namespace's network
+# policies (wave 17), which already hold its rules, so the pod starts under them. Only clusters labelled platform.example/remediation=true
+# get it (off by default; scripts/bootstrap-argocd.sh --enable-remediation, which needs --enable-observability). The same label turns
+# on the Alertmanager route to it (platform/argocd/apps/91-observability-stack.yaml, values-remediation-true.yaml of the stack).
+#
+# The image comes from deploy/helm/values/images.yaml, the file every service's Application reads: the shared tag, and the digest
+# once a release has pinned it. Until then the reference is a tag that was never published for this image and the pod cannot pull,
+# which is intentional and the same as the services before their first release (ADR-0016).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: observability-remediation
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "18"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            platform.example/managed: "true"
+            platform.example/observability: "true"
+            platform.example/remediation: "true"
+  template:
+    metadata:
+      name: 'observability-remediation-{{ .nameNormalized }}'
+      labels:
+        platform.example/addon: observability-remediation
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: platform-observability
+      source:
+        repoURL: https://github.com/Franklindot04/Multi-Cloud-SRE-Platform.git
+        targetRevision: main
+        path: platform/observability/remediation
+        helm:
+          releaseName: remediation
+          # Only images.yaml: the chart's own values.yaml is always the base under it. Listing values.yaml here as well would apply it
+          # again on top, and its empty image.registry would replace the registry of images.yaml.
+          valueFiles:
+            - ../../../deploy/helm/values/images.yaml
+      destination:
+        server: '{{ .server }}'
+        namespace: observability
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - PruneLast=true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/enforce-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+        retry:
+          limit: 10
+          backoff:
+            duration: 15s
+            factor: 2
+            maxDuration: 5m

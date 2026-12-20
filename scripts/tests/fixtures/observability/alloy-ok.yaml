@@ -11,8 +11,18 @@ data:
         names = ["shop", "data"]
       }
     }
+    discovery.kubernetes "remediation" {
+      role = "pod"
+      namespaces {
+        names = ["observability"]
+      }
+      selectors {
+        role  = "pod"
+        label = "app.kubernetes.io/name=remediation"
+      }
+    }
     loki.source.kubernetes "pods" {
-      targets    = discovery.kubernetes.pods.targets
+      targets    = array.concat(discovery.kubernetes.pods.targets, discovery.kubernetes.remediation.targets)
       forward_to = [loki.process.pods.receiver]
     }
     loki.process "pods" {

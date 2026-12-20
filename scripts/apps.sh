@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test, build or lint the sample application services.
+# Test, build or lint the sample application services and the remediation service.
 #
 #   scripts/apps.sh test    unit and handler tests for every service
 #   scripts/apps.sh lint    go vet and gofmt, ruff, checkstyle, shellcheck (as CI runs it)
@@ -13,7 +13,7 @@
 # Environment:
 #   JAVA_IMAGE  Maven image used for payments when no local JDK 25 exists
 #               (default maven:3.9.12-eclipse-temurin-25-noble)
-#   APPS_SERVICES  space-separated services to act on (gateway notifier orders payments); default all.
+#   APPS_SERVICES  space-separated services to act on (gateway notifier orders payments remediation); default all.
 #               The shell script lint step runs only when this is unset. CI uses it for per-service jobs.
 #   INTEGRATION_NETWORK  compose network of the integration stack (default sre-sample-integration_default);
 #               the payments tests run in a container on it, so they need no JDK 25 and no published port
@@ -164,22 +164,22 @@ java_check() {
 
 if [ "$action" = "build" ]; then
   if docker_ready; then
-    for svc in gateway orders payments notifier; do
+    for svc in gateway orders payments notifier remediation; do
       wanted "$svc" || continue
       run_step "build $svc image" docker build -q -t "sre-sample/$svc:local" "$apps/$svc"
     done
   else
-    for svc in gateway orders payments notifier; do
+    for svc in gateway orders payments notifier remediation; do
       wanted "$svc" || continue
       echo "==> $svc"
       skip "Docker is not available"
     done
   fi
 else
-  for svc in gateway notifier; do
+  for svc in gateway notifier remediation; do
     wanted "$svc" || continue
-    if [ "$action" = "integration" ] && [ "$svc" = "gateway" ]; then
-      continue # the gateway has no data layer
+    if [ "$action" = "integration" ] && [ "$svc" != "notifier" ]; then
+      continue # the gateway has no data layer, and the remediation service talks only to the Kubernetes API
     fi
     echo "==> $action $svc"
     if have go; then
