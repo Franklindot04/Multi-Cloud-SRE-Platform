@@ -1,6 +1,6 @@
 # AWS EKS
 
-Creates and destroys the EKS cluster in `infra/terraform/environments/aws`. The cluster is intended to be applied briefly and destroyed.
+Creates and destroys the EKS cluster in `infra/terraform/environments/aws`. The cluster is intended to be applied briefly and destroyed. The same session on Google Cloud is in the [GCP GKE runbook](gcp-gke.md).
 
 ## Cost
 

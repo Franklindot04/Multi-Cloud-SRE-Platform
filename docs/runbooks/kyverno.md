@@ -171,7 +171,7 @@ The signature policy loads (its CEL compiles) and has been compared with `script
 
 Kyverno's webhook configurations and its policies must go before the namespaces and Argo CD, or a webhook with no controller behind it can block the deletions that follow. The scripts do it ([data layer teardown](data-layer.md#teardown), [Argo CD teardown](argocd.md#teardown)):
 
-- `scripts/teardown-prep.sh` has 16 steps (13 with `--skip-aws`). It removes the label `platform.example/policy` with the others, waits for the `policy-*` Applications, then deletes every `ClusterPolicy`, `Policy`, `ValidatingPolicy` and `ImageValidatingPolicy`, then the validating and mutating webhook configurations whose names start with `kyverno` and only those, and waits for them to be gone.
+- `scripts/teardown-prep.sh` has 16 steps (13 with `--skip-aws`, 21 with `--cloud gcp`). It removes the label `platform.example/policy` with the others, waits for the `policy-*` Applications, then deletes every `ClusterPolicy`, `Policy`, `ValidatingPolicy` and `ImageValidatingPolicy`, then the validating and mutating webhook configurations whose names start with `kyverno` and only those, and waits for them to be gone.
 - `scripts/teardown-argocd.sh` has 11 steps and refuses to start while a Kyverno policy or webhook configuration is left.
 - Both are tested against a fake `kubectl` and not against a cluster. Run `--dry-run` first and read the output.
 

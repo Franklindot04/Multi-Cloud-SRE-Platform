@@ -11,6 +11,8 @@ has to wait is tested. Markers, as files in $FAKE_STATE:
   never-ready     new pods never become Ready (a rollback that cannot finish)
   fail-drain      `drain` fails after cordoning
   fail-restore    `scale` to more than zero replicas fails (a rollback that cannot finish)
+  context-gone    every call with --context fails, as when the context is renamed while a run goes on
+  slow            every call with --context takes three seconds
   revert-scale    a read of a Deployment puts back the replica count an experiment took away (what Argo CD self-heal does)
 The fake also stands in for the real thing in one more way: it announces itself with FAKE_KUBECTL=1 in `kubectl version --client` so the
 tests can check that the fake, and not a real kubectl, is the one found on the PATH.
@@ -20,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 STATE = os.environ.get("FAKE_STATE")
 if not STATE:
@@ -215,7 +218,9 @@ def main():
     state = load()
     init(state)
     state = load()
-    if context is not None and context != state["context"]:
+    if context is not None and marker("slow"):
+        time.sleep(3)
+    if context is not None and (context != state["context"] or marker("context-gone")):
         die('context "{}" does not exist'.format(context))
     if argv[:1] in (["-n"], ["--namespace"]) and len(argv) > 2:
         argv = argv[2:3] + argv[0:2] + argv[3:]  # `kubectl -n shop get ...` is `kubectl get ... -n shop`

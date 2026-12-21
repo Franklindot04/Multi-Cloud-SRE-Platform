@@ -169,7 +169,7 @@ Delete everything that makes AWS create load balancers **while the load balancer
    kubectl delete svc -A --field-selector spec.type=LoadBalancer
    ```
 
-   Then tear the data layer down as its runbook says: delete the `Cluster`, the `RabbitmqCluster` and its StatefulSet (a RabbitMQ pod survives the `RabbitmqCluster`), the claims including `platform-valkey`, and confirm the cloud volumes are gone. `scripts/teardown-prep.sh --context <CTX> --region <REGION>` runs that whole order, including the label and workload commands above, with waits (you do not need to run those yourself) ([data layer teardown](data-layer.md#teardown)). Do not skip it: volumes outlive the cluster.
+   Then tear the data layer down as its runbook says: delete the `Cluster`, the `RabbitmqCluster` and its StatefulSet (a RabbitMQ pod survives the `RabbitmqCluster`), the claims including `platform-valkey`, and confirm the cloud volumes are gone. `scripts/teardown-prep.sh --context <CTX> --region <REGION>` (on GKE `--cloud gcp --context <CTX>`, see the [GCP GKE teardown](gcp-gke.md#teardown)) runs that whole order, including the label and workload commands above, with waits (you do not need to run those yourself) ([data layer teardown](data-layer.md#teardown)). Do not skip it: volumes outlive the cluster.
 
    The RabbitMQ operator is usually already gone when its cluster is deleted, because the Applications are removed first. The `RabbitmqCluster` then cannot finish deleting, and `teardown-prep.sh` handles that by removing only the operator's own finalizer from it, and saying so.
 

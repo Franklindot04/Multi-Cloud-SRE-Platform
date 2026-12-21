@@ -66,7 +66,7 @@ scripts/chaos-load.sh stop
 
 ### What a run does
 
-1. **Checks the cluster.** The kubectl context must name a cluster that matches `preconditions.clusterNamePattern`, which must contain `dev`. Only the cluster name is compared and printed; an account number in an EKS context is never shown.
+1. **Checks the cluster.** The kubectl context must name a cluster that matches `preconditions.clusterNamePattern`, which must contain `dev`. Only the cluster name is compared and printed; an account number in an EKS context or a project ID in a GKE context is never shown.
 2. **Checks the preconditions.** Enough ready nodes, enough ready replicas of the target, no page alert firing, and no leftover of an earlier run (the load helper is not one).
 3. **Checks the steady state.** Every probe that applies before the injection must pass. A red steady state means nothing is injected.
 4. **Injects.** One typed action. Its rollback is registered before it changes anything.

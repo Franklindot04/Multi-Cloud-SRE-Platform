@@ -3,9 +3,11 @@
 # Terraform does not manage (volumes, load balancers, security groups). Run it before terraform destroy.
 #
 #   scripts/teardown-prep.sh --context CONTEXT [--region REGION] [--cluster-name NAME] [--dry-run]
+#   scripts/teardown-prep.sh --cloud gcp --context CONTEXT [--dry-run]
 #
 # Steps, in this order. Each one waits for its result and the script stops at the first step that does not
-# complete within the timeout; nothing later runs after a failure.
+# complete within the timeout; nothing later runs after a failure. Steps 1 to 13 are the same on both clouds. AWS has
+# 16 steps (13 with --skip-aws) and GCP has 21.
 #
 #    1. remove the cluster Secret labels platform.example/apps, platform.example/data,
 #       platform.example/observability, platform.example/policy, platform.example/external-secrets and
@@ -39,6 +41,26 @@
 #       volumes are left
 #   15. AWS: confirm no load balancer created by the AWS Load Balancer Controller remains
 #   16. AWS: confirm no security group created by the AWS Load Balancer Controller remains
+#
+# With --cloud gcp, steps 14 to 21 replace the three AWS checks. They look for what GKE creates for claims, Ingresses and LoadBalancer
+# Services, in the order the objects depend on each other:
+#
+#   14. GCP: confirm no persistent disk named pvc-* remains, so only node boot disks are left
+#   15. GCP: confirm no forwarding rule remains
+#   16. GCP: confirm no target proxy (HTTP or HTTPS) remains
+#   17. GCP: confirm no URL map remains
+#   18. GCP: confirm no backend service remains
+#   19. GCP: confirm no health check remains (the legacy HTTP ones of LoadBalancer Services included)
+#   20. GCP: confirm no network endpoint group remains
+#   21. GCP: confirm no firewall rule named k8s-* remains
+#
+# Steps 15 to 20 count the names GKE gives such objects: k8s-*, k8s1-* or k8s2-*, and "a" with 31 hexadecimal digits for a LoadBalancer
+# Service. Firewall rules named gke-* belong to the cluster and go with it. The checks cover the region of the cluster and global
+# objects. A name does not say which cluster it belongs to, so a second cluster in the same project and region is counted too.
+#
+# The project and the location come from the Terraform outputs of infra/terraform/environments/gcp, read before step 1. The project is
+# handed to gcloud in the environment and never printed. The messages of terraform, gcloud and (with --cloud gcp) kubectl are dropped
+# when a command fails, because they can name the project or the account: the script says which step failed instead.
 #
 # Before step 1 the script also looks for what an unfinished chaos run left (the label chaos.platform.example/managed-by=chaos-run on
 # workloads, pods and policies of shop, data, observability, kyverno, external-secrets and argo-rollouts, and on nodes: what
@@ -78,12 +100,14 @@
 #
 # Options:
 #   --context CONTEXT     kubectl context of the cluster to prepare; required
+#   --cloud aws|gcp       cloud the cluster runs in (default: aws). gcp needs terraform and gcloud, not the AWS CLI, and a context
+#                         named by scripts/gke-credentials.sh; it refuses the three AWS options below
 #   --region REGION       AWS region for steps 14 to 16 (default: AWS_REGION, then AWS_DEFAULT_REGION)
 #   --cluster-name NAME   only count load balancers and security groups tagged for this cluster (default: any
 #                         created by the controller in the region)
-#   --skip-aws            stop after step 13 (GKE, or no AWS credentials yet)
+#   --skip-aws            stop after step 13 (no AWS credentials yet)
 #   --timeout SECONDS     time each step may take (default 600)
-#   --dry-run             print what would run, run no change, make no AWS call; read-only kubectl
+#   --dry-run             print what would run, run no change, make no AWS, Google Cloud or Terraform call; read-only kubectl
 #                         queries are still used to name the resources
 #   -h, --help            show this help
 #
@@ -92,6 +116,8 @@
 set -euo pipefail
 
 CONTEXT=""
+CLOUD="aws"
+AWS_OPTION=""
 DRY_RUN=0
 SKIP_AWS=0
 TIMEOUT=600
@@ -112,6 +138,10 @@ MQ_SELECTOR="app.kubernetes.io/name=rabbitmq-cluster-operator"
 MQ_FINALIZER="deletion.finalizers.rabbitmqclusters.rabbitmq.com"
 LB_TAG="elbv2.k8s.aws/cluster"
 PVC_TAG="kubernetes.io/created-for/pvc/name"
+GCP_TF_DIR="infra/terraform/environments/gcp"
+# The names GKE gives the parts of a load balancer (see the header), and the columns that say where each one is.
+GCP_LB_NAMES='^(k8s[0-9]*-|a[0-9a-f]{31}$)'
+GCP_COLUMNS="value(name,zone.basename(),region.basename())"
 # The kinds of policies: the classic ClusterPolicy and Policy (kyverno.io/v1) and the CEL-based ValidatingPolicy and ImageValidatingPolicy
 # (policies.kyverno.io/v1) that platform/security/policies uses. Only Policy is namespaced.
 KYVERNO_POLICY_CRDS="clusterpolicies.kyverno.io policies.kyverno.io validatingpolicies.policies.kyverno.io imagevalidatingpolicies.policies.kyverno.io"
@@ -139,14 +169,21 @@ while [ "$#" -gt 0 ]; do
       CONTEXT="$2"
       shift 2
       ;;
+    --cloud)
+      [ "$#" -ge 2 ] || usage_error "--cloud needs a value"
+      CLOUD="$2"
+      shift 2
+      ;;
     --region)
       [ "$#" -ge 2 ] || usage_error "--region needs a value"
       REGION="$2"
+      AWS_OPTION="--region"
       shift 2
       ;;
     --cluster-name)
       [ "$#" -ge 2 ] || usage_error "--cluster-name needs a value"
       CLUSTER_NAME="$2"
+      AWS_OPTION="--cluster-name"
       shift 2
       ;;
     --timeout)
@@ -156,6 +193,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --skip-aws)
       SKIP_AWS=1
+      AWS_OPTION="--skip-aws"
       shift
       ;;
     --dry-run)
@@ -166,7 +204,11 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    *) usage_error "unknown argument: $1" ;;
+    *)
+      # Not repeated for GKE: someone who passes the project ID by mistake should not see it echoed.
+      [ "$CLOUD" = aws ] || usage_error "unknown argument"
+      usage_error "unknown argument: $1"
+      ;;
   esac
 done
 
@@ -177,19 +219,46 @@ esac
 case "$POLL" in
   '' | *[!0-9]* | 0) usage_error "TEARDOWN_POLL_SECONDS must be a positive number of seconds" ;;
 esac
-if [ "$SKIP_AWS" -eq 0 ] && [ -z "$REGION" ]; then
+case "$CLOUD" in
+  aws) ;;
+  gcp)
+    [ -z "$AWS_OPTION" ] || usage_error "$AWS_OPTION is for AWS and is not available with --cloud gcp"
+    # The context is printed with every command, and the name gcloud gives it has the project in it.
+    case "$CONTEXT" in
+      gke_*) usage_error "the context has the long name from gcloud: run scripts/gke-credentials.sh and pass the context name it prints" ;;
+    esac
+    ;;
+  *) usage_error "--cloud must be aws or gcp" ;;
+esac
+if [ "$CLOUD" = aws ] && [ "$SKIP_AWS" -eq 0 ] && [ -z "$REGION" ]; then
   usage_error "--region (or AWS_REGION) is required for the AWS checks; pass --skip-aws to leave them out"
 fi
 
 command -v kubectl > /dev/null 2>&1 || usage_error "kubectl is not installed"
-if [ "$SKIP_AWS" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+if [ "$CLOUD" = aws ] && [ "$SKIP_AWS" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   command -v aws > /dev/null 2>&1 || usage_error "the AWS CLI is not installed; pass --skip-aws to leave the AWS checks out"
 fi
+if [ "$CLOUD" = gcp ] && [ "$DRY_RUN" -eq 0 ]; then
+  for tool in terraform gcloud; do
+    command -v "$tool" > /dev/null 2>&1 || usage_error "$tool is not installed"
+  done
+fi
 
-k() { kubectl --context "$CONTEXT" "$@"; }
+k() {
+  if [ "$CLOUD" = aws ]; then
+    kubectl --context "$CONTEXT" "$@"
+    return
+  fi
+  # On GKE a refused request names the account, so only the fact that it failed is passed on.
+  kubectl --context "$CONTEXT" "$@" 2> /dev/null || {
+    echo "kubectl failed; its message is not shown because it can name the account (run the command yourself to read it)" >&2
+    return 1
+  }
+}
 
 TOTAL=16
 [ "$SKIP_AWS" -eq 0 ] || TOTAL=13
+[ "$CLOUD" = aws ] || TOTAL=21
 n=0
 DETAIL=""
 
@@ -354,6 +423,59 @@ no_security_groups() {
     return 1
   }
   if aws_empty "$DETAIL"; then DETAIL=""; else return 1; fi
+}
+
+# read_output NAME REGEX: print one output of the GCP stack, or fail without repeating what Terraform said or returned.
+read_output() {
+  local value
+  value="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && terraform -chdir="$GCP_TF_DIR" output -raw "$1" 2> /dev/null)" ||
+    fail "could not read the Terraform output $1 (is the GCP stack initialised and applied, and are you signed in?)"
+  [[ "$value" =~ $2 ]] || fail "Terraform output $1 is empty or has an unexpected format"
+  printf '%s' "$value"
+}
+
+GCP_PROJECT=""
+GCP_REGION=""
+
+# What the current GCP check looks for: the `gcloud compute` groups to list and the names that count as left behind.
+GCP_GROUPS=""
+GCP_NAMES=""
+
+# Check used by wait_for: none of GCP_GROUPS lists a name that matches GCP_NAMES in the region of the cluster or among the global
+# objects. A gcloud failure ends the script at once: waiting does not mend a login or a permission.
+gcp_none_left() {
+  local group rows names left=""
+  for group in $GCP_GROUPS; do
+    rows="$(CLOUDSDK_CORE_PROJECT="$GCP_PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
+      gcloud compute "$group" list --format="$GCP_COLUMNS" 2> /dev/null < /dev/null)" ||
+      fail "step $n of $TOTAL could not be checked: 'gcloud compute $group list' failed (are you signed in, and may you list them?)"
+    names="$(printf '%s\n' "$rows" |
+      awk -F '\t' -v region="$GCP_REGION" '($2 == "" && $3 == "") || $3 == region || index($2, region "-") == 1 { print $1 }' |
+      grep -E -e "$GCP_NAMES" || true)"
+    [ -z "$names" ] || left="${left:+$left
+}$names"
+  done
+  DETAIL=""
+  [ -n "$left" ] || return 0
+  DETAIL="$left
+Count: $(printf '%s\n' "$left" | grep -c .). How to remove them: docs/runbooks/gcp-gke.md, \"Leftovers\""
+  return 1
+}
+
+# gcp_check WHAT NAMES GROUP...: one step that confirms that nothing of WHAT is left.
+gcp_check() {
+  local what="$1" group
+  GCP_NAMES="$2"
+  shift 2
+  GCP_GROUPS="$*"
+  step "GCP: no $what remains"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    for group in "$@"; do
+      echo "  dry run: would run: gcloud compute $group list (names that match $GCP_NAMES)"
+    done
+  else
+    wait_for "no $what exists" gcp_none_left
+  fi
 }
 
 crd_present() { k get crd "$1" -o name > /dev/null 2>&1; }
@@ -529,12 +651,25 @@ warn_chaos_leftovers() {
 }
 
 echo "Teardown preparation for the cluster in kubectl context: $CONTEXT"
-[ "$DRY_RUN" -eq 0 ] || echo "DRY RUN: no change is made and no AWS call is made."
+if [ "$DRY_RUN" -eq 1 ]; then
+  if [ "$CLOUD" = aws ]; then
+    echo "DRY RUN: no change is made and no AWS call is made."
+  else
+    echo "DRY RUN: no change is made and no Google Cloud or Terraform call is made."
+  fi
+fi
 
 # Refuse to guess: the context must exist and must hold the Argo CD cluster Secret.
 k config get-contexts -o name > /dev/null 2>&1 || usage_error "kubectl could not read its configuration"
 if ! k config get-contexts -o name 2> /dev/null | grep -Fxq -- "$CONTEXT"; then
   usage_error "kubectl context '$CONTEXT' does not exist (see: kubectl config get-contexts)"
+fi
+
+if [ "$CLOUD" = gcp ] && [ "$DRY_RUN" -eq 0 ]; then
+  GCP_PROJECT="$(read_output project_id '^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$')"
+  GCP_REGION="$(read_output cluster_location '^[a-z]+-[a-z]+[0-9]+(-[a-z])?$')"
+  # A zonal cluster gives a zone (europe-north1-a): the region is what comes before the letter.
+  GCP_REGION="${GCP_REGION%-[a-z]}"
 fi
 
 warn_chaos_leftovers
@@ -712,7 +847,16 @@ wait_for "no claim remains in the $DATA_NS namespace" no_pvc
 step "Confirm kubectl get pv is empty"
 wait_for "kubectl get pv lists nothing" no_pv
 
-if [ "$SKIP_AWS" -eq 1 ]; then
+if [ "$CLOUD" = gcp ]; then
+  gcp_check "persistent disk of a claim (pvc-*)" '^pvc-' disks
+  gcp_check "forwarding rule created by GKE" "$GCP_LB_NAMES" forwarding-rules
+  gcp_check "target proxy created by GKE" "$GCP_LB_NAMES" target-http-proxies target-https-proxies
+  gcp_check "URL map created by GKE" "$GCP_LB_NAMES" url-maps
+  gcp_check "backend service created by GKE" "$GCP_LB_NAMES" backend-services
+  gcp_check "health check created by GKE" "$GCP_LB_NAMES" health-checks http-health-checks
+  gcp_check "network endpoint group created by GKE" "$GCP_LB_NAMES" network-endpoint-groups
+  gcp_check "firewall rule of a load balancer (k8s-*)" '^k8s[0-9]*-' firewall-rules
+elif [ "$SKIP_AWS" -eq 1 ]; then
   echo
   echo "AWS checks skipped (--skip-aws). For GKE, list disks with the commands in docs/runbooks/data-layer.md."
 else
@@ -744,5 +888,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
 else
   echo "Teardown preparation finished. The cluster holds no data volumes, claims or controller-created load balancers."
   echo "Next: scripts/teardown-argocd.sh --context $CONTEXT removes the namespaces, the storage class and Argo CD."
-  echo "Then terraform destroy (docs/runbooks/aws-eks.md)."
+  if [ "$CLOUD" = aws ]; then
+    echo "Then terraform destroy (docs/runbooks/aws-eks.md)."
+  else
+    echo "Then terraform destroy (docs/runbooks/gcp-gke.md)."
+  fi
 fi
