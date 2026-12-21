@@ -37,3 +37,8 @@ output "get_credentials_command" {
   description = "Command that writes this cluster's credentials into your kubeconfig."
   value       = "gcloud container clusters get-credentials ${google_container_cluster.this.name} --location ${var.location} --project ${var.project_id}"
 }
+
+output "master_ipv4_cidr" {
+  description = "Private /28 of the control plane. The API server's private endpoint is in this range, outside the VPC."
+  value       = one(google_container_cluster.this.private_cluster_config[*].master_ipv4_cidr_block)
+}

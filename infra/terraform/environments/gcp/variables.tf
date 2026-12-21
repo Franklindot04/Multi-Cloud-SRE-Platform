@@ -86,15 +86,25 @@ variable "gke_spot" {
 }
 
 variable "gke_min_node_count" {
-  description = "Minimum nodes per zone."
+  description = "Minimum nodes per zone. The node pool also starts with this many nodes, and changing it after the first apply replaces the pool, so set it before applying (3 for a full-platform session)."
   type        = number
   default     = 1
+
+  validation {
+    condition     = var.gke_min_node_count >= 0 && floor(var.gke_min_node_count) == var.gke_min_node_count
+    error_message = "gke_min_node_count must be a whole number of zero or more."
+  }
 }
 
 variable "gke_max_node_count" {
-  description = "Maximum nodes per zone."
+  description = "Maximum nodes per zone for the autoscaler (4 for a full-platform session, one above the starting 3)."
   type        = number
   default     = 3
+
+  validation {
+    condition     = var.gke_max_node_count >= 1 && var.gke_max_node_count >= var.gke_min_node_count && floor(var.gke_max_node_count) == var.gke_max_node_count
+    error_message = "gke_max_node_count must be a whole number of at least 1 and not less than gke_min_node_count."
+  }
 }
 
 variable "gke_disk_size_gb" {

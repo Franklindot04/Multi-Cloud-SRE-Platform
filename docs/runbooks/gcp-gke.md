@@ -19,20 +19,63 @@ Destroy the stack as soon as you are done.
 - A GCP project with billing enabled and its project ID
 - Terraform 1.11 or later, the Google Cloud CLI, `kubectl` and the GKE auth plugin (below)
 - The state bucket from [terraform-bootstrap](terraform-bootstrap.md) and a local `backend.<environment>.hcl`
-- These APIs enabled in the project:
+- The APIs and roles below
+- Your public IP address for the control plane allowlist (for example from `curl https://checkip.amazonaws.com`). It goes into `terraform.tfvars`; do not paste it into tickets or chat.
 
-  ```bash
-  gcloud services enable \
-    compute.googleapis.com \
-    container.googleapis.com \
-    cloudkms.googleapis.com \
-    iam.googleapis.com \
-    cloudresourcemanager.googleapis.com \
-    --project <PROJECT_ID>
-  ```
+### APIs
 
-- Permission to create clusters, networks, service accounts, IAM bindings and KMS keys. For a personal sandbox project, `roles/owner` is the simplest; otherwise combine `roles/container.admin`, `roles/compute.networkAdmin`, `roles/iam.serviceAccountAdmin`, `roles/resourcemanager.projectIamAdmin` and `roles/cloudkms.admin`.
-- Your public IP address for the control plane allowlist (for example from `curl https://checkip.amazonaws.com`)
+Enable them once for each project:
+
+```bash
+gcloud services enable \
+  serviceusage.googleapis.com \
+  compute.googleapis.com \
+  container.googleapis.com \
+  cloudkms.googleapis.com \
+  iam.googleapis.com \
+  iamcredentials.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  storage.googleapis.com \
+  --project <PROJECT_ID>
+```
+
+Add `dns.googleapis.com` only if `dns_name` is set.
+
+| API | Why |
+| --- | --- |
+| `serviceusage.googleapis.com` | Enabling the other APIs goes through it, and it checks the quota project that `gcloud auth application-default set-quota-project` sets. It is on by default in new projects |
+| `compute.googleapis.com` | The VPC, subnet, Cloud Router, Cloud NAT and firewall rules, and the node VMs |
+| `container.googleapis.com` | The GKE cluster and its node pool |
+| `cloudkms.googleapis.com` | The key ring and key that encrypt Kubernetes secrets, and the binding for the GKE service agent |
+| `iam.googleapis.com` | The node service account, the add-on service accounts and their Workload Identity bindings |
+| `iamcredentials.googleapis.com` | Workload Identity Federation for GKE: a Kubernetes service account that impersonates a Google service account (external-dns, cert-manager) gets its tokens through this API |
+| `cloudresourcemanager.googleapis.com` | The project IAM bindings for the node service account (and `roles/dns.reader` for the add-ons), and reading the project number for the GKE service agent |
+| `storage.googleapis.com` | The Terraform state in the bucket from [terraform-bootstrap](terraform-bootstrap.md) |
+| `dns.googleapis.com` (only with `dns_name`) | The Cloud DNS zone and the zone-level bindings for the add-ons |
+
+### IAM roles for the person running Terraform
+
+For a personal sandbox project, `roles/owner` is the simplest. Otherwise grant these, at project level unless noted:
+
+| Role | Why |
+| --- | --- |
+| `roles/container.admin` | Create, update and delete the cluster and node pool |
+| `roles/compute.networkAdmin` | The VPC, subnet, Cloud Router and Cloud NAT. It cannot create or change firewall rules |
+| `roles/compute.securityAdmin` | The four firewall rules of the network module (internal, IAP SSH, health checks, deny all) |
+| `roles/iam.serviceAccountAdmin` | Create the node and add-on service accounts, and set the Workload Identity binding on the add-on accounts |
+| `roles/iam.serviceAccountUser` | Attach the dedicated node service account to the cluster and node pool (`iam.serviceAccounts.actAs`); without it GKE refuses to use that account |
+| `roles/resourcemanager.projectIamAdmin` | Grant the node service account its five project roles, and `roles/dns.reader` to the add-on accounts |
+| `roles/cloudkms.admin` | Create the key ring and key, and grant the GKE service agent access to the key |
+| `roles/serviceusage.serviceUsageAdmin` | Enable the APIs above (`serviceusage.services.enable`) and use the project as the quota project of your application default credentials (`serviceusage.services.use`) |
+| `roles/storage.objectAdmin`, **on the state bucket only** | Read and write the state and its lock file. Grant it on the bucket, not the project |
+| `roles/dns.admin` (only with `dns_name`) | Create the Cloud DNS zone and grant the add-on accounts `roles/dns.admin` on that zone |
+
+To grant the state bucket role on the bucket only:
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://<STATE_BUCKET_NAME> \
+  --member=user:<YOUR_ACCOUNT> --role=roles/storage.objectAdmin
+```
 
 Install the auth plugin if needed:
 
@@ -54,12 +97,13 @@ gcloud auth application-default set-quota-project <PROJECT_ID>
 
 The network and cluster are applied together. Terraform creates the network first because the cluster depends on it.
 
+Put the inputs in a local `terraform.tfvars`, so the project ID and your address stay out of shell history. Copy the tracked example and replace the placeholders; it also has the node counts for a full-platform session (start with 3, room for 4) and explains the KMS suffix. `terraform.tfvars` and `backend.dev.hcl` are ignored by Git.
+
 ```bash
 cd infra/terraform/environments/gcp
+cp terraform.tfvars.example terraform.tfvars   # replace the placeholders
 terraform init -backend-config=backend.dev.hcl
-terraform plan -var environment=dev -var project_id=<PROJECT_ID> \
-  -var 'master_authorized_cidrs=["<YOUR_IP>/32"]' \
-  -out=tfplan
+terraform plan -out=tfplan
 ```
 
 Review the plan. Expect the network resources plus a node service account with five IAM bindings, a KMS key ring, key and IAM binding, the cluster and one node pool. Then:
@@ -70,9 +114,23 @@ terraform apply tfplan
 
 Creation takes roughly 10 to 15 minutes. Do not set `nat_mode=none` while the cluster exists: private nodes need Cloud NAT to pull from non-Google registries.
 
-If a previous cluster with the same name was destroyed, the KMS key ring still exists. Pass `-var gke_kms_name_suffix=-2` (or another unused suffix), or import the existing key ring; see the [module README](../../infra/terraform/modules/gcp-gke/README.md#re-creating-the-cluster).
+If a previous cluster with the same name was destroyed, the KMS key ring still exists. Set `gke_kms_name_suffix` in `terraform.tfvars` to an unused suffix (`-2`, then `-3`), or import the existing key ring; see the [module README](../../infra/terraform/modules/gcp-gke/README.md#re-creating-the-cluster).
 
-Keep the `-var` values in a local `terraform.tfvars` (ignored by Git) if you apply repeatedly.
+The node pool starts with `gke_min_node_count` nodes. Changing that number after the first apply replaces the node pool, so set the counts before applying.
+
+## Reading outputs
+
+`project_id` is a sensitive output: `terraform output` shows it as `<sensitive>`. It is only there to confirm the target, and nothing should print it. Read the values you need by name with `-raw`:
+
+```bash
+terraform output -raw region; echo
+terraform output -raw cluster_name; echo
+terraform output -raw cluster_location; echo
+terraform output -raw vpc_cidr; echo           # the VPC /16: nodes, pods and Services
+terraform output -raw master_ipv4_cidr; echo   # the control plane /28, outside the VPC
+```
+
+Never run `terraform output project_id`, `terraform output -raw project_id` or `terraform output -json`: asking for a sensitive output by name, `-raw` and `-json` all print it in clear text, and scripts must not do it either. Several other outputs contain the project ID as part of their value (`get_credentials_command`, `workload_pool`, `node_service_account_email`, `kms_key_id`, `network_id` and the add-on service account emails), so do not paste the full `terraform output` listing into a ticket or chat either. The kubeconfig context name that `get-credentials` writes contains it too.
 
 ## Kubeconfig
 
@@ -107,20 +165,44 @@ The image comes from a non-Google registry, so it can only be pulled over Cloud 
 
 ## Destroy
 
-1. Delete anything created in the cluster that provisions Google Cloud resources outside Terraform: `Service` objects of type `LoadBalancer`, `Ingress` resources, and `PersistentVolumeClaim`s. Otherwise forwarding rules, firewall rules and disks are left behind and block deletion of the network.
+> **This step does not tear down the platform.** The full platform teardown on GKE (Argo CD, the applications, the data layer and the disks behind its claims) is documented separately and is not covered here. Until it is done, a `terraform destroy` leaves persistent disks behind and may fail on the network. The current reference for the order is the [data layer teardown](data-layer.md#teardown).
+
+1. Remove the load balancers that Kubernetes created outside Terraform: `Ingress` objects and `Service` objects of type `LoadBalancer`. Otherwise their forwarding rules, firewall rules and addresses are left behind and block deletion of the network. The system namespaces (`kube-system`, `kube-public`, `gke-managed-*`) and `argocd` are left alone.
+
+   List them first and read the list. Use the context of this cluster, never the current one by default:
 
    ```bash
-   kubectl delete svc,ingress --all-namespaces --all
-   kubectl delete pvc --all --all-namespaces
+   ctx=<GKE_CONTEXT>
+   list="$(mktemp)"
+   kubectl --context "$ctx" get ingress --all-namespaces --no-headers \
+     -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name \
+     | awk '$1 != "kube-system" && $1 != "kube-public" && $1 != "argocd" && $1 !~ /^gke-managed-/ {print $1, "ingress/" $2}' > "$list"
+   kubectl --context "$ctx" get service --all-namespaces --no-headers \
+     -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,TYPE:.spec.type \
+     | awk '$3 == "LoadBalancer" && $1 != "kube-system" && $1 != "kube-public" && $1 != "argocd" && $1 !~ /^gke-managed-/ {print $1, "service/" $2}' >> "$list"
+   cat "$list"
    ```
 
-2. Destroy the stack:
+   Each line is a namespace and an object. If anything in the list is not yours to delete, stop. If Argo CD manages an object in the list, it re-creates it after the deletion: stop and use the full platform teardown instead. Otherwise delete exactly what was listed, wait for each deletion, and remove the list:
 
    ```bash
-   terraform destroy -var environment=dev -var project_id=<PROJECT_ID>
+   while read -r ns obj; do
+     kubectl --context "$ctx" -n "$ns" delete "$obj" --wait=true
+   done < "$list"
+   rm -f "$list"
    ```
 
-3. If `gke_deletion_protection` was enabled, set it to `false` and apply before destroying.
+   Then `gcloud compute forwarding-rules list` must show nothing that the cluster created.
+
+2. If `gke_deletion_protection` was enabled, set it to `false` in `terraform.tfvars` and apply first.
+
+3. Destroy the stack, with the same `terraform.tfvars`:
+
+   ```bash
+   terraform destroy
+   ```
+
+4. Before the next apply in this project, set a new `gke_kms_name_suffix`: the key ring of this cluster remains.
 
 ## Destroy checklist
 
