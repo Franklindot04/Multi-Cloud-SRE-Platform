@@ -1,0 +1,46 @@
+# Copy to terraform.tfvars (ignored by Git) and replace the placeholders. Never commit the real file:
+# it holds the project ID and your own address.
+#
+#   cp terraform.tfvars.example terraform.tfvars
+
+# --- Required ---
+
+# The GCP project this environment runs in. Keep it out of shell history, logs and screenshots.
+project_id = "<PROJECT_ID>"
+
+# dev, staging or prod; also the state prefix in backend.<environment>.hcl.
+environment = "dev"
+
+# --- Control plane access ---
+
+# Your own public address as a /32. Empty means nobody outside the VPC can reach the API server,
+# including you. The value below is a documentation address: replace it.
+master_authorized_cidrs = ["203.0.113.10/32"]
+
+# --- Nodes for a full-platform session ---
+
+# Per zone; the default cluster is zonal, so these are the node totals. A regional cluster runs
+# them in three zones. The pool starts with gke_min_node_count nodes, and changing that number after
+# the first apply replaces the node pool, so set both before applying. The defaults are 1 and 3.
+gke_min_node_count = 3
+gke_max_node_count = 4
+
+# --- KMS key ring ---
+
+# Key rings cannot be deleted, so the ring from an earlier cluster of the same name still exists
+# after a destroy and the next apply fails on it. Use a new, unused suffix after every destroy
+# (-2, then -3, and so on). Leave it empty for the very first apply in a project.
+gke_kms_name_suffix = ""
+
+# --- Optional (defaults shown) ---
+
+# region       = "europe-north1"
+# gke_location = "europe-north1-a"
+# vpc_cidr     = "10.20.0.0/16"
+# gke_spot     = true
+# nat_mode     = "enabled" # the nodes need Cloud NAT while the cluster exists
+
+# DNS is off until dns_name is set; a zone bills monthly.
+# dns_name                = "gke.example.com"
+# enable_external_dns_iam = false
+# enable_cert_manager_iam = false

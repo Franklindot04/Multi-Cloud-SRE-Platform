@@ -127,6 +127,25 @@ run "defaults" {
     condition     = output.workload_pool == "test-project-123.svc.id.goog" && output.get_credentials_command == "gcloud container clusters get-credentials test-dev --location europe-north1-a --project test-project-123"
     error_message = "Workload pool and get-credentials outputs are wrong."
   }
+
+  assert {
+    condition     = output.master_ipv4_cidr == "172.16.0.0/28"
+    error_message = "master_ipv4_cidr should expose the control plane range."
+  }
+}
+
+run "full_session_node_counts" {
+  command = plan
+
+  variables {
+    min_node_count = 3
+    max_node_count = 4
+  }
+
+  assert {
+    condition     = google_container_node_pool.default.initial_node_count == 3 && google_container_node_pool.default.autoscaling[0].min_node_count == 3 && google_container_node_pool.default.autoscaling[0].max_node_count == 4
+    error_message = "A full-platform session should start with 3 nodes and allow 4."
+  }
 }
 
 run "node_roles_are_least_privilege" {

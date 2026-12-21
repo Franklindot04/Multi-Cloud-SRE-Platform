@@ -108,7 +108,7 @@ Cloud KMS key rings cannot be deleted. Destroying the cluster schedules the key'
 | `enable_managed_prometheus` | `bool` | `false` | Managed Service for Prometheus. |
 | `machine_type` | `string` | `"e2-standard-2"` | Node machine type. |
 | `spot` | `bool` | `true` | Use Spot VMs. |
-| `min_node_count` / `max_node_count` | `number` | `1` / `3` | Autoscaling bounds per zone. |
+| `min_node_count` / `max_node_count` | `number` | `1` / `3` | Autoscaling bounds per zone. The pool also starts with `min_node_count` nodes; the initial count cannot change without replacing the pool, so set it before the first apply. |
 | `disk_size_gb` | `number` | `50` | Node boot disk size in GiB. |
 | `disk_type` | `string` | `"pd-balanced"` | `pd-standard`, `pd-balanced` or `pd-ssd`. |
 | `node_labels` | `map(string)` | `{}` | Kubernetes labels for the nodes. |
@@ -126,6 +126,7 @@ Cloud KMS key rings cannot be deleted. Destroying the cluster schedules the key'
 | `node_service_account_email` | Dedicated node service account |
 | `kms_key_id` | KMS key ID (null when encryption is off) |
 | `get_credentials_command` | `gcloud container clusters get-credentials ...` command |
+| `master_ipv4_cidr` | Private `/28` of the control plane, which holds the API server's private endpoint (outside the VPC) |
 
 ## Cost
 
