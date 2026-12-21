@@ -89,9 +89,27 @@ printf '%s' "$INTERVAL" | grep -Eq '^[0-9]+(\.[0-9]+)?$' || die "--interval must
 awk -v i="$INTERVAL" 'BEGIN { exit !(i >= 0.2 && i <= 5) }' || die "--interval must be from 0.2 to 5 seconds, not $INTERVAL"
 
 context="$(kubectl config current-context 2> /dev/null)" || die "kubectl has no current context"
-cluster="${context##*/}"
+# Only the cluster name is compared and printed, as in scripts/chaos-run.py: the rest of an EKS context can hold the account, and the rest of a
+# gke_<project>_<location>_<cluster> context the project. None of those parts can hold an underscore, so any other gke_ name is refused.
+case "$context" in
+  gke_*)
+    printf '%s' "$context" | grep -Eq '^gke_[^_]+_[^_]+_[^_]+$' ||
+      die "the kubectl context starts with gke_ but is not gke_<project>_<location>_<cluster>: run scripts/gke-credentials.sh, which names it after the cluster"
+    cluster="${context##*_}"
+    ;;
+  *) cluster="${context##*/}" ;;
+esac
 printf '%s' "$cluster" | grep -Eq "$PATTERN" || die "the cluster '$cluster' does not match the pattern $PATTERN: nothing was touched"
-k() { kubectl --context "$context" "$@"; }
+# kubectl, with the cluster name in place of the context in its error messages. Its output and exit status are passed on as they are.
+k() {
+  { kubectl --context "$context" "$@" 2>&1 >&3 3>&- | hide_context >&2; } 3>&1
+}
+hide_context() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "${line//"$context"/$cluster}"
+  done
+}
 
 case "$command_name" in
   status)

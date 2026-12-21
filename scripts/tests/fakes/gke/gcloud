@@ -6,6 +6,9 @@
 #   endpoint         the address of the control plane
 #   gcloud-fails     the container commands fail
 #   no-context       get-credentials succeeds and writes no context
+#   compute/GROUP    what `compute GROUP list` prints for scripts/teardown-prep.sh: name, zone and region, separated by tabs, with the
+#                    zone and the region empty for a global object (missing: nothing)
+#   compute-fails    a file: `compute GROUP list` fails for the group it names
 # get-credentials adds a line to $FAKE_STATE/contexts, in the format of the fake kubectl. Any other call exits 99.
 set -eu
 
@@ -42,6 +45,24 @@ case "$*" in
       mv "$state/contexts.new" "$state/contexts"
     fi
     echo "kubeconfig entry generated for $long." >&2
+    ;;
+  "compute disks list --format=value(name,zone.basename(),region.basename())" | \
+    "compute forwarding-rules list --format=value(name,zone.basename(),region.basename())" | \
+    "compute target-http-proxies list --format=value(name,zone.basename(),region.basename())" | \
+    "compute target-https-proxies list --format=value(name,zone.basename(),region.basename())" | \
+    "compute url-maps list --format=value(name,zone.basename(),region.basename())" | \
+    "compute backend-services list --format=value(name,zone.basename(),region.basename())" | \
+    "compute health-checks list --format=value(name,zone.basename(),region.basename())" | \
+    "compute http-health-checks list --format=value(name,zone.basename(),region.basename())" | \
+    "compute network-endpoint-groups list --format=value(name,zone.basename(),region.basename())" | \
+    "compute firewall-rules list --format=value(name,zone.basename(),region.basename())")
+    [ "${CLOUDSDK_CORE_PROJECT:-}" = "$project" ] || { echo "ERROR: wrong project ${CLOUDSDK_CORE_PROJECT:-none}" >&2; exit 1; }
+    if [ "$(cat "$state/compute-fails" 2> /dev/null || true)" = "$2" ]; then
+      echo "ERROR: (gcloud.compute.$2.list) Some requests did not succeed: operator@example.com lacks compute.$2.list on projects/$project" >&2
+      exit 1
+    fi
+    echo "Listing $2 of projects/$project as operator@example.com" >&2
+    if [ -e "$state/compute/$2" ]; then cat "$state/compute/$2"; fi
     ;;
   *)
     echo "fake gcloud: unexpected call: $*" >&2

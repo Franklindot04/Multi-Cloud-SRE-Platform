@@ -170,35 +170,42 @@ Do this **before `terraform destroy`**, in this order: `scripts/teardown-prep.sh
 ```bash
 scripts/teardown-prep.sh --context <EKS_CONTEXT> --region <REGION> --dry-run     # print every step, change nothing
 scripts/teardown-prep.sh --context <EKS_CONTEXT> --region <REGION> --cluster-name <CLUSTER_NAME>
+scripts/teardown-prep.sh --cloud gcp --context <GKE_CONTEXT>     # on GKE; also with --dry-run first
 ```
 
-`--context` is required (the script never uses the current context). It waits for each step (`--timeout`, 600 seconds a step by default) and stops at the first one that does not finish, so it is safe to run again after fixing the cause. It deletes only the named resources in the `argocd`, `shop`, `data` and `observability` namespaces, never forces a deletion, and does not delete namespaces, the storage class, Argo CD or anything in the cloud; that is `scripts/teardown-argocd.sh`, which refuses to start while a volume or a claim is left. `--skip-aws` stops after step 12 (GKE, or no AWS credentials). It was tested against a fake `kubectl` and a fake `aws`, not against a real cluster: run `--dry-run` first and read the output.
+`--context` is required (the script never uses the current context). It waits for each step (`--timeout`, 600 seconds a step by default) and stops at the first one that does not finish, so it is safe to run again after fixing the cause. It deletes only the named resources in the `argocd`, `shop`, `data` and `observability` namespaces, never forces a deletion, and does not delete namespaces, the storage class, Argo CD or anything in the cloud; that is `scripts/teardown-argocd.sh`, which refuses to start while a volume or a claim is left. `--skip-aws` stops after step 13 (no AWS credentials). `--cloud gcp` replaces the AWS checks with those for GKE ([GCP GKE teardown](gcp-gke.md#teardown)). It was tested against a fake `kubectl` and a fake `aws`, not against a real cluster: run `--dry-run` first and read the output.
 
-The steps, in order:
+The steps, in order. There are 16 on AWS (13 with `--skip-aws`) and 21 on GCP; the first 13 are the same:
 
-1. Remove the cluster Secret label keys (`apps`, `data` and `observability`).
-2. Wait for the `apps-*`, `data-*` and `observability-*` Applications to go. This also removes the CloudNativePG, RabbitMQ Cluster and Prometheus operators.
-3. Wait for the `shop` namespace to empty.
-4. If the `observability` namespace exists, wait for its pods to go.
-5. If it exists, delete its PersistentVolumeClaims. There are none unless the [persistent values](../../platform/observability/README.md#sizing-and-storage) were used.
-6. Delete the CloudNativePG `Database` objects (`platform-pg-orders`, `platform-pg-payments`) and wait for them.
-7. Delete the CloudNativePG `Cluster`.
-8. Delete the `RabbitmqCluster` and wait for it, then its StatefulSet if that survives.
-9. Wait for the pods in `data` to go.
-10. Delete the PersistentVolumeClaims, including `platform-valkey`.
-11. Confirm `kubectl get pv` is empty.
-12. to 14. AWS: no leftover tagged volumes, load balancers or security groups.
+1. Remove the cluster Secret label keys of the optional layers.
+2. Wait for the `apps-*`, `data-*`, `observability-*`, `policy-*`, `eso-*` and `delivery-*` Applications to go, after removing the annotation that pauses one. This also removes the CloudNativePG, RabbitMQ Cluster and Prometheus operators.
+3. Delete the Kyverno policies and webhook configurations.
+4. Delete the External Secrets objects and webhook configurations.
+5. Delete the pod and the policy of the chaos load helper, then wait for the `shop` namespace to empty.
+6. If the `observability` namespace exists, wait for its pods to go.
+7. If it exists, delete its PersistentVolumeClaims. There are none unless the [persistent values](../../platform/observability/README.md#sizing-and-storage) were used.
+8. Delete the CloudNativePG `Database` objects (`platform-pg-orders`, `platform-pg-payments`) and wait for them.
+9. Delete the CloudNativePG `Cluster`.
+10. Delete the `RabbitmqCluster` and wait for it, then its StatefulSet if that survives.
+11. Wait for the pods in `data` to go.
+12. Delete the PersistentVolumeClaims, including `platform-valkey`.
+13. Confirm `kubectl get pv` is empty.
 
-**Operators that are already gone.** Step 2 removes the operators, but a `Database` and a `RabbitmqCluster` carry a finalizer that only their operator can remove, so their deletion would otherwise hang until the timeout. In steps 6 and 8 the script deletes the object and, while it waits, checks whether the operator still has a running pod (`cnpg-system` and `rabbitmq-system` are only read). With the operator running it just waits. With the operator gone it removes the one finalizer the operator would have removed, from that one object, prints what it removed and why, and carries on:
+Then the cloud checks:
+
+- **AWS, steps 14 to 16:** no leftover tagged volumes, load balancers or security groups.
+- **GCP, steps 14 to 21:** no `pvc-*` disk, and no forwarding rule, target proxy, URL map, backend service, health check, network endpoint group or `k8s-*` firewall rule made by GKE.
+
+**Operators that are already gone.** Step 2 removes the operators, but a `Database` and a `RabbitmqCluster` carry a finalizer that only their operator can remove, so their deletion would otherwise hang until the timeout. In steps 8 and 10 the script deletes the object and, while it waits, checks whether the operator still has a running pod (`cnpg-system` and `rabbitmq-system` are only read). With the operator running it just waits. With the operator gone it removes the one finalizer the operator would have removed, from that one object, prints what it removed and why, and carries on:
 
 | Object | Finalizer the script may remove | Operator it looks for |
 | --- | --- | --- |
 | `Database` (`databases.postgresql.cnpg.io`) | `cnpg.io/deleteDatabase` | pods labelled `app.kubernetes.io/name=cloudnative-pg` in `cnpg-system` |
 | `RabbitmqCluster` (`rabbitmqclusters.rabbitmq.com`) | `deletion.finalizers.rabbitmqclusters.rabbitmq.com` | pods labelled `app.kubernetes.io/name=rabbitmq-cluster-operator` in `rabbitmq-system` |
 
-Nothing else is ever changed. An object stuck on any other finalizer is left alone: the script times out and prints the finalizers it found. If it cannot ask the cluster whether the operator runs, it stops. The `Database` objects use `databaseReclaimPolicy: retain`, so removing them does not drop the databases; they go with the `Cluster` in step 5. Under `--dry-run` it says, per object, whether it would only wait or would remove the finalizer.
+Nothing else is ever changed. An object stuck on any other finalizer is left alone: the script times out and prints the finalizers it found. If it cannot ask the cluster whether the operator runs, it stops. The `Database` objects use `databaseReclaimPolicy: retain`, so removing them does not drop the databases; they go with the `Cluster` in step 9. Under `--dry-run` it says, per object, whether it would only wait or would remove the finalizer.
 
-**The Prometheus Operator needs no such handling.** Its only finalizer is `monitoring.coreos.com/status-cleanup`, set on the `Prometheus` object itself (never on a `ServiceMonitor`, `PodMonitor` or rule) and only when the operator's `StatusForConfigurationResources` feature gate is on. The gate is off by default and the stack does not turn it on, so nothing holds the objects when the operator goes first (checked against the operator source at the pinned version, see [ADR-0020](../adr/0020-metrics-stack.md)). If someone enabled the gate and a `Prometheus` is stuck, step 5 times out on the pods that remain and prints this; the script does not remove that finalizer. Step 6 deletes the claims of the optional persistent volumes, which would otherwise keep billing after `terraform destroy`.
+**The Prometheus Operator needs no such handling.** Its only finalizer is `monitoring.coreos.com/status-cleanup`, set on the `Prometheus` object itself (never on a `ServiceMonitor`, `PodMonitor` or rule) and only when the operator's `StatusForConfigurationResources` feature gate is on. The gate is off by default and the stack does not turn it on, so nothing holds the objects when the operator goes first (checked against the operator source at the pinned version, see [ADR-0020](../adr/0020-metrics-stack.md)). If someone enabled the gate and a `Prometheus` is stuck, step 6 times out on the pods that remain and prints this; the script does not remove that finalizer. Step 7 deletes the claims of the optional persistent volumes, which would otherwise keep billing after `terraform destroy`.
 
 ### By hand
 
@@ -277,6 +284,8 @@ Nothing else is ever changed. An object stuck on any other finalizer is left alo
    gcloud compute disks list --project <PROJECT_ID> --filter='-users:*' --format='value(name,zone.basename())'
    ```
 
+   The other checks for GKE are in the [destroy checklist](gcp-gke.md#destroy-checklist) of its runbook.
+
 6. **AWS: check for load balancers and security groups created by the AWS Load Balancer Controller.** The controller tags what it creates with `elbv2.k8s.aws/cluster` (the cluster name). Both queries must come back empty; a security group can take a few minutes to go after its load balancer:
 
    ```bash
@@ -290,7 +299,7 @@ Nothing else is ever changed. An object stuck on any other finalizer is left alo
    ```
 
    A security group left behind blocks deletion of the VPC. Delete a survivor only after its load balancer and network interfaces are gone.
-7. **Delete the namespaces and the storage class** (Argo CD does not prune them; `scripts/teardown-argocd.sh --context <EKS_CONTEXT>` does this and also removes Argo CD), then continue with the [Argo CD](argocd.md#teardown) and [EKS](aws-eks.md#destroy) or [GKE](gcp-gke.md#destroy-checklist) teardown and `terraform destroy`:
+7. **Delete the namespaces and the storage class** (Argo CD does not prune them; `scripts/teardown-argocd.sh --context <EKS_CONTEXT>` does this and also removes Argo CD), then continue with the [Argo CD](argocd.md#teardown) and [EKS](aws-eks.md#destroy) or [GKE](gcp-gke.md#teardown) teardown and `terraform destroy`:
 
    ```bash
    kubectl --context <EKS_CONTEXT> delete namespace data shop cnpg-system rabbitmq-system
@@ -304,7 +313,7 @@ Nothing else is ever changed. An object stuck on any other finalizer is left alo
 - [ ] `kubectl -n data get pvc` shows nothing and `kubectl get pv` is empty
 - [ ] AWS: no `kubernetes.io/created-for/pvc/name` volumes (only node root volumes remain) and no `available` volumes in the region
 - [ ] AWS: no load balancer and no security group tagged `elbv2.k8s.aws/cluster` for this cluster
-- [ ] GCP: no `pvc-` disks and no disks without users
+- [ ] GCP: no `pvc-` disks and no disks without users, and none of the load balancer parts of the [GKE checklist](gcp-gke.md#destroy-checklist)
 - [ ] Namespaces and the `platform-data` storage class deleted (`scripts/teardown-argocd.sh` does this, then removes Argo CD)
 
 ## Troubleshooting

@@ -101,6 +101,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$CONTEXT" ] || usage_error "--context is required (the cluster is never taken from the current context)"
+# The context is printed with every command, and the name gcloud gives a GKE context has the project in it.
+case "$CONTEXT" in
+  gke_*) usage_error "the context has the long name from gcloud: run scripts/gke-credentials.sh and pass the context name it prints" ;;
+esac
 case "$TIMEOUT" in
   '' | *[!0-9]*) usage_error "--timeout must be a number of seconds" ;;
 esac
@@ -497,5 +501,5 @@ if [ "$DRY_RUN" -eq 1 ]; then
 else
   echo "Argo CD is removed. The data, shop and observability namespaces, the storage class and the argocd namespace are gone;"
   echo "the Argo CD CRDs are left and go with the cluster."
-  echo "Next: terraform destroy (docs/runbooks/aws-eks.md)."
+  echo "Next: terraform destroy (docs/runbooks/aws-eks.md, or docs/runbooks/gcp-gke.md on GKE)."
 fi

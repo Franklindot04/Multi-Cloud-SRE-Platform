@@ -43,6 +43,7 @@
 #   eso-webhooks        the two validating webhook configurations of the External Secrets Operator (secretstore-validate and
 #                       externalsecret-validate) exist; deleting one creates deleted-<object>
 #   stuck-eso-webhooks  the External Secrets webhook configurations are not removed by a deletion
+#   forbidden           deleting the claims fails with a message that names the account and the project, as GKE words it
 # For scripts/teardown-argocd.sh (the marker argocd-script switches the Application list to this model):
 #   ns-data, ns-shop, ns-argocd
 #                       these namespaces exist (the observability one is obs-namespace); deleting one creates
@@ -473,6 +474,10 @@ case "$*" in
     if flag pvc-deleted && flag stuck-pg2-claim; then echo persistentvolumeclaim/platform-pg-2; fi
     ;;
   "-n data delete persistentvolumeclaim/"*" --wait=true --timeout="*)
+    if flag forbidden; then
+      echo 'Error from server (Forbidden): User "operator@example.com" cannot delete resource "persistentvolumeclaims" in project example-project' >&2
+      exit 1
+    fi
     mark pvc-deleted
     echo "$4 deleted"
     ;;

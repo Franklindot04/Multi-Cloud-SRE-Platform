@@ -252,9 +252,23 @@ def semantic_problems(exp, path):
 # ---------------------------------------------------------------------------------------------------------------------------------
 
 def cluster_name(context):
-    """The name of the cluster from a kubectl context. An EKS context is often an ARN with the account in it: only the part after the
-    last slash is kept, and nothing else is ever printed."""
+    """The name of the cluster from a kubectl context; nothing else of the context is ever printed. An EKS context is often an ARN with
+    the account in it: only the part after the last slash is kept. A GKE context is the cluster name when scripts/gke-credentials.sh
+    made it, and gke_<project>_<location>_<cluster> when gcloud did: only the cluster is kept. None of the three parts can hold an
+    underscore, so a gke_ name with another number of parts is refused rather than guessed at."""
+    context = context.strip()
+    if context.startswith("gke_"):
+        parts = context.split("_")
+        if len(parts) != 4 or not all(parts):
+            raise Refused("the kubectl context starts with gke_ but is not gke_<project>_<location>_<cluster>: run scripts/gke-credentials.sh, which names it after the cluster")
+        return parts[3]
     return context.rsplit("/", 1)[-1].strip()
+
+
+def kubectl_error(proc, context):
+    """The last line of what a failed kubectl said, with the cluster name in place of the context it was given."""
+    line = ((proc.stderr or proc.stdout).strip().splitlines() or ["no output"])[-1]
+    return line.replace(context, cluster_name(context))
 
 
 class Blast:
@@ -317,13 +331,15 @@ class Kube:
 
     def _run(self, args, input_text=None, timeout=180):
         self.calls += 1
-        proc = subprocess.run(["kubectl", "--context", self.context] + list(args), input=input_text, capture_output=True, text=True, timeout=timeout)
-        return proc
+        try:
+            return subprocess.run(["kubectl", "--context", self.context] + list(args), input=input_text, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:  # its message is the whole command line, context included
+            raise RuntimeError("kubectl {} did not answer within {}s".format(" ".join(args[:3]), timeout)) from None
 
     def read(self, *args):
         proc = self._run(args)
         if proc.returncode != 0:
-            raise Refused("kubectl {} failed: {}".format(" ".join(args[:3]), ((proc.stderr or proc.stdout).strip().splitlines() or ["no output"])[-1]))
+            raise Refused("kubectl {} failed: {}".format(" ".join(args[:3]), kubectl_error(proc, self.context)))
         return proc.stdout
 
     def read_json(self, *args):
@@ -336,7 +352,7 @@ class Kube:
         self.mutations.append({"at": stamp(), "what": what, "kind": kind, "namespace": namespace, "name": name})
         proc = self._run(args, input_text=input_text, timeout=timeout)
         if proc.returncode != 0:
-            raise RuntimeError("{} failed: {}".format(what, ((proc.stderr or proc.stdout).strip().splitlines() or ["no output"])[-1]))
+            raise RuntimeError("{} failed: {}".format(what, kubectl_error(proc, self.context)))
         return proc.stdout
 
 

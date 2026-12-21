@@ -310,7 +310,7 @@ Nothing new is needed. The label `platform.example/progressive-delivery` is remo
 
 ## Checks for the next apply session
 
-For everything that has been merged and not run on a cluster. Use it with `docs/runbooks/aws-eks.md`. Each step names the runbook that explains it. **First-time** means it has never run on a cluster. In every command `<EKS_CONTEXT>` is the context of the cluster. Stop at the first step that fails.
+For everything that has been merged and not run on a cluster. On GKE, use the [verification plan of the GKE runbook](gcp-gke.md#verification-plan) instead: it has the steps below that apply there, in the order for that cluster, and says which are skipped. The steps here are for EKS. Use them with `docs/runbooks/aws-eks.md`. Each step names the runbook that explains it. **First-time** means it has never run on a cluster. In every command `<EKS_CONTEXT>` is the context of the cluster. Stop at the first step that fails.
 
 ### Before the apply
 

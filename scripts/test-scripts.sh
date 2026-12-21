@@ -6,7 +6,8 @@
 # the fakes are in scripts/tests/fakes. It also tests the
 # --enable-observability flag of scripts/bootstrap-argocd.sh (dry run only) and the observability checks of
 # scripts/chart-contract-check.py, and runs the chaos framework tests (scripts/chaos-tests.sh).
-# scripts/gke-credentials.sh, the --cloud gcp path of scripts/bootstrap-argocd.sh and the cloud each ApplicationSet selects are tested
+# scripts/gke-credentials.sh, the --cloud gcp path of scripts/bootstrap-argocd.sh and of scripts/teardown-prep.sh, and the cloud each
+# ApplicationSet selects are tested
 # against the fakes in scripts/tests/fakes/gke.
 # Plain bash (3.2 compatible), no framework, no network. Fixtures are in scripts/tests/fixtures.
 #
@@ -5007,6 +5008,170 @@ gke_run "$bootstrap" --cloud aws --context eks-context --yes --enable-data
 check "--cloud aws is the same as the default" cmp "$work/aws-default" "$work/gboth"
 gke_run "$bootstrap" --context test-context --dry-run
 sed -n '/^{$/,/^}$/p' "$work/gout" > "$work/secret-aws.json"
+
+echo "teardown-prep.sh --cloud gcp and teardown-argocd.sh on GKE"
+
+# The kubectl fake of the AWS teardown tests, because the steps in the cluster are the same, next to the gcloud, terraform, helm and aws
+# fakes for GKE. aws is there to record a call: this path must make none.
+gke_teardown_bin="$work/gke-teardown-bin"
+mkdir -p "$gke_teardown_bin"
+ln -sf "$fakes/kubectl" "$gke_teardown_bin/kubectl"
+ln -sf "$fakes/helm" "$gke_teardown_bin/helm"
+for tool in gcloud terraform aws; do ln -sf "$gke_fakes/$tool" "$gke_teardown_bin/$tool"; done
+hash -r
+for tool in kubectl helm gcloud terraform aws; do
+  found="$(PATH="$gke_teardown_bin:$PATH" command -v "$tool" || true)"
+  case "$found:$(readlink "$found" 2> /dev/null || true)" in
+    "$gke_teardown_bin/$tool:$fakes/"*) ;;
+    *)
+      echo "FATAL: the $tool on the PATH is not the fake ($found): refusing to run the GKE teardown tests" >&2
+      exit 1
+      ;;
+  esac
+done
+ok "kubectl, helm, gcloud, terraform and aws resolve to the fakes"
+
+# new_gke_teardown: an applied GCP stack, and a cluster as new_cluster makes it with the operators gone.
+new_gke_teardown() {
+  new_gke_state
+  mkdir -p "$gke_state/compute"
+  printf '%s\n' "$gke_name" other-cluster > "$gke_state/contexts"
+  printf '%s\n' clusters.postgresql.cnpg.io rabbitmqclusters.rabbitmq.com databases.postgresql.cnpg.io > "$gke_state/crds"
+}
+gke_teardown() {
+  gke_path="$gke_teardown_bin:$PATH" TEARDOWN_POLL_SECONDS=1 gke_run "$teardown" --cloud gcp --context "$gke_name" --timeout 1 "$@"
+}
+# gke_left GROUP LINE...: what gcloud lists for a group (name, zone and region).
+gke_left() {
+  local group="$1"
+  shift
+  printf '%b\n' "$@" > "$gke_state/compute/$group"
+}
+gke_groups() { sed -n 's/^compute \([a-z-]*\) list .*/\1/p' "$gke_state/gcloud.log" | tr '\n' ' '; }
+
+new_gke_teardown
+gke_teardown
+check "nothing left behind: the script exits 0" test "$rc" -eq 0
+check "it has 21 steps, all of them run" test "$(grep -c -E '^\[[0-9]+/21\] ' "$work/gout")" = 21 -a "$(grep -c '^\[21/21\] ' "$work/gout")" = 1
+check "the first 13 are the steps of the AWS run" test "$(sed -n 's/^\[\([0-9]*\)\/21\] //p' "$work/gout" | head -13)" = "$(sed -n 's/^\[\([0-9]*\)\/13\] //p' <<< "$(PATH="$fakes:$PATH" FAKE_STATE="$gke_state" "$teardown" --context "$gke_name" --skip-aws --dry-run)")"
+check "steps 14 to 21 list the disks, then the parts of a load balancer from the outside in, then the firewall rules" test "$(gke_groups)" = "disks forwarding-rules target-http-proxies target-https-proxies url-maps backend-services health-checks http-health-checks network-endpoint-groups firewall-rules "
+check "gcloud is only asked to list" test "$(grep -v -c -E '^compute [a-z-]+ list --format=' "$gke_state/gcloud.log")" = 0
+check "the project is on no gcloud, terraform or kubectl command line" test "$(cat "$gke_state/gcloud.log" "$gke_state/terraform.log" "$gke_state/kubectl.log" | grep -c "$gke_project")" = 0
+check "aws is never called" test ! -e "$gke_state/aws.log"
+check "Terraform is asked for the project and the location, by name" test "$(sed 's/.*output //' "$gke_state/terraform.log" | tr '\n' ' ')" = "-raw project_id -raw cluster_location "
+check "the end points at the next script and the GKE runbook" test "$(grep -c -e "scripts/teardown-argocd.sh --context $gke_name " -e 'docs/runbooks/gcp-gke.md' "$work/gout")" = 2
+check "no output has the project, the account or the endpoint in it" clean_output
+
+# What belongs to someone else: another region, a name GKE does not give, and the firewall rules of the cluster and the stack.
+new_gke_teardown
+gke_left disks "gke-$gke_name-default-0a1b\teurope-north1-a\t" 'pvc-far\tus-east1-b\t' 'data-pvc-1\teurope-north1-a\t' 'pvc-far2\teurope-north10-a\t'
+gke_left forwarding-rules 'website\t\t' 'a-front-door\t\t' 'k8s-fw-far\t\tus-east1' 'a0123456789abcdef\t\teurope-north1'
+gke_left backend-services 'k8sites\t\t' 'website-k8s-be\t\t'
+gke_left firewall-rules "gke-$gke_name-0a1b2c3d-all\t\t" "$gke_name-allow-internal\t\t" 'allow-k8s-api\t\t'
+gke_teardown
+check "names from another region, other names and the rules of the cluster and the stack are not counted" test "$rc" -eq 0
+
+# Each kind of leftover, by the name GKE gives it: GROUP, step, name, zone, region.
+while IFS='|' read -r group step_no name zone region; do
+  new_gke_teardown
+  gke_left "$group" 'unrelated\t\t' "$name\t$zone\t$region"
+  gke_teardown
+  check "$group: a leftover fails step $step_no" test "$rc" -eq 1 -a "$(grep -c '^\[' "$work/gout")" = "$step_no"
+  check "$group: it is named and counted, and nothing else is" test "$(grep -c -x -e "$name" -e "Count: 1\..*" "$work/gerr")" = 2 -a "$(grep -c unrelated "$work/gboth")" = 0
+  check "$group: the output is clean" clean_output
+done << 'LEFTOVERS'
+disks|14|pvc-0a1b2c3d-0000-4000-8000-000000000001|europe-north1-a|
+disks|14|pvc-0a1b2c3d-0000-4000-8000-000000000002||europe-north1
+forwarding-rules|15|k8s2-fr-0a1b2c3d-shop-gateway-abcdefgh||
+forwarding-rules|15|a0123456789abcdef0123456789abcde||europe-north1
+target-http-proxies|16|k8s2-tp-0a1b2c3d-shop-gateway-abcdefgh||
+target-https-proxies|16|k8s-tps-shop-gateway--0a1b2c3d4e5f6a7b||
+url-maps|17|k8s2-um-0a1b2c3d-shop-gateway-abcdefgh||
+backend-services|18|k8s1-0a1b2c3d-shop-gateway-8080-abcdefgh||
+health-checks|19|k8s1-0a1b2c3d-shop-gateway-8080-abcdefgh||
+http-health-checks|19|k8s-0a1b2c3d4e5f6a7b-node||
+network-endpoint-groups|20|k8s1-0a1b2c3d-shop-gateway-8080-abcdefgh|europe-north1-a|
+firewall-rules|21|k8s-fw-a0123456789abcdef0123456789abcde||
+firewall-rules|21|k8s-fw-l7--0a1b2c3d4e5f6a7b||
+LEFTOVERS
+
+new_gke_teardown
+gke_left disks 'pvc-1\teurope-north1-a\t' 'pvc-2\teurope-north1-a\t' 'pvc-3\teurope-north1-b\t'
+gke_teardown
+check "three disks are all named, with their count" test "$(grep -c -x -e 'pvc-[123]' -e 'Count: 3\..*' "$work/gerr")" = 4
+
+for group in disks forwarding-rules target-http-proxies target-https-proxies url-maps backend-services health-checks http-health-checks network-endpoint-groups firewall-rules; do
+  new_gke_teardown
+  echo "$group" > "$gke_state/compute-fails"
+  gke_teardown
+  step_no="$(grep -c '^\[' "$work/gout")"
+  check "a gcloud failure on $group ends the run at once and names step $step_no" test "$rc" -eq 1 -a "$(grep -c "^error: step $step_no of 21 could not be checked: 'gcloud compute $group list' failed" "$work/gerr")" = 1 -a "$(grep -c "^compute $group " "$gke_state/gcloud.log")" = 1
+  check "and its message is not repeated" test "$(grep -c -i -e 'requests did not succeed' -e 'lacks compute' "$work/gboth")" = 0 -a "$(clean_output && echo clean)" = clean
+done
+
+for output in project_id cluster_location; do
+  new_gke_teardown
+  rm "$gke_state/outputs/$output"
+  gke_teardown
+  check "a missing output $output stops the script before it changes anything" test "$rc" -eq 1 -a "$(grep -c -e ' label ' -e ' delete ' "$gke_state/kubectl.log")" = 0
+  check "and is reported without what Terraform said" gke_refused "could not read the Terraform output $output"
+  printf 'Not %s valid' "$gke_project" > "$gke_state/outputs/$output"
+  gke_teardown
+  check "an output $output in another format is refused without showing it" gke_refused "Terraform output $output is empty or has an unexpected format"
+done
+
+new_gke_teardown
+printf 'europe-north1' > "$gke_state/outputs/cluster_location"
+gke_left disks 'pvc-1\teurope-north1-c\t'
+gke_teardown
+check "a regional cluster: a disk in any of its zones is found" test "$rc" -eq 1 -a "$(grep -c -x 'pvc-1' "$work/gerr")" = 1
+
+new_gke_teardown
+: > "$gke_state/forbidden"
+gke_teardown
+check "a kubectl failure is reported by its command" gke_refused "command failed or did not finish within 1s: k -n data delete persistentvolumeclaim/platform-pg-1"
+check "and says why its message is not shown" grep -q 'kubectl failed; its message is not shown' "$work/gerr"
+
+new_gke_teardown
+gke_teardown --dry-run
+check "a dry run exits 0 and shows the 21 steps" test "$rc" -eq 0 -a "$(grep -c -E '^\[[0-9]+/21\] ' "$work/gout")" = 21
+check "it calls neither gcloud nor terraform and changes nothing" test ! -e "$gke_state/gcloud.log" -a ! -e "$gke_state/terraform.log" -a "$(grep -c -e ' delete ' -e ' label ' -e ' patch ' -e ' annotate ' "$gke_state/kubectl.log")" = 0
+check "it prints the ten list commands it would run" test "$(grep -c 'dry run: would run: gcloud compute [a-z-]* list' "$work/gout")" = 10
+
+for option in "--region eu-north-1" "--cluster-name platform" "--skip-aws"; do
+  new_gke_teardown
+  # shellcheck disable=SC2086 # an option and its value
+  gke_teardown $option
+  check "${option%% *} is refused with --cloud gcp" test "$rc" -eq 2 -a "$(grep -c -- "^error: ${option%% *} is for AWS" "$work/gerr")" = 1 -a ! -e "$gke_state/kubectl.log"
+done
+gke_path="$gke_teardown_bin:$PATH" gke_run "$teardown" --cloud gcp --context "$gke_entry" --dry-run
+check "the long context name is refused without repeating it" gke_refused "run scripts/gke-credentials.sh and pass the context name it prints"
+gke_teardown "$gke_project"
+check "an unknown argument is refused without repeating it" gke_refused "error: unknown argument"
+gke_path="$gke_teardown_bin:$PATH" gke_run "$teardown" --cloud azure --context "$gke_name"
+check "another cloud is refused with exit 2" test "$rc" -eq 2 -a "$(grep -c -- '^error: --cloud must be aws or gcp' "$work/gerr")" = 1
+
+# The default is AWS, and naming it changes nothing. The region of the caller's shell must not matter for GKE either.
+new_cluster
+run_teardown --context test-cluster --region eu-north-1 --timeout 5
+cp "$work/tdout" "$work/teardown-default"
+check "without --cloud there are 16 steps, the last three for AWS" test "$rc" -eq 0 -a "$(grep -c -E '^\[[0-9]+/16\] ' "$work/tdout")" = 16 -a "$(grep -c -E '^\[1[456]/16\] AWS: ' "$work/tdout")" = 3 -a "$(grep -c -i -e gcloud -e gcp "$work/tdout")" = 0
+new_cluster
+run_teardown --cloud aws --context test-cluster --region eu-north-1 --timeout 5
+check "--cloud aws prints the same as the default" cmp "$work/teardown-default" "$work/tdout"
+new_cluster
+run_teardown --context test-cluster --skip-aws --timeout 5
+check "and 13 with --skip-aws" test "$(grep -c -E '^\[[0-9]+/13\] ' "$work/tdout")" = 13
+
+# teardown-argocd.sh works on the cluster alone, so it is the same script on GKE.
+new_argo_cluster
+printf '%s\n' "$gke_name" > "$state/contexts"
+run_argocd --context "$gke_name" --timeout 5
+check "teardown-argocd.sh runs its 11 steps on a GKE context" test "$rc" -eq 0 -a "$(grep -c -E '^\[[0-9]+/11\] ' "$work/tdout")" = 11
+check "and names the GKE runbook at the end" grep -q 'Next: terraform destroy (docs/runbooks/aws-eks.md, or docs/runbooks/gcp-gke.md on GKE)' "$work/tdout"
+new_argo_cluster
+run_argocd --context "$gke_entry" --dry-run
+check "it refuses the long context name without repeating it, before any call" test "$rc" -eq 2 -a "$(clean_output "$work/tdout" && echo clean)" = clean -a ! -e "$state/kubectl.log"
 
 check "no output of any run above has the project, an account or the endpoint in it" clean_output "$work/gke-all-output"
 

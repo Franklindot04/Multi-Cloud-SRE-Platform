@@ -26,6 +26,8 @@ fakes="$PWD/scripts/tests/fakes/chaos"
 fx="scripts/tests/fixtures/chaos"
 example="scripts/tests/fixtures/chaos/t-delete-pod.yaml"
 cluster="multi-cloud-sre-dev"
+gke_project="example-project"
+gke_context="gke_${gke_project}_europe-north1-a_${cluster}"
 
 py="$(./scripts/python-with-yaml.sh)" || {
   echo "  skip  no Python with PyYAML found (installing yamllint provides it)"
@@ -283,6 +285,70 @@ edit_cluster 's["context"] = "arn:aws:eks:eu-north-1:123456789012:cluster/multi-
 chaos "$example"
 expect 0 "Cluster      multi-cloud-sre-dev (matches" "a context that is an ARN is compared on the cluster name"
 check "and the account in it is never printed" test "$(grep -c '123456789012' "$work/out")" = 0
+
+# The same for a GKE context under the name gcloud gives it, gke_<project>_<location>_<cluster>. What each run printed and wrote is kept
+# in gke-output, and none of it may have the project in it. The short name scripts/gke-credentials.sh sets is what the other tests use.
+: > "$work/gke-output"
+gke_chaos() {
+  chaos "$@"
+  cat "$work/out" >> "$work/gke-output"
+  if [ -d "$results" ]; then find "$results" -type f -exec cat {} + >> "$work/gke-output"; fi
+}
+gke_state() {
+  new_state
+  edit_cluster "s['context'] = '${1:-$gke_context}'"
+}
+gke_state
+gke_chaos "$example"
+expect 0 "Cluster      multi-cloud-sre-dev (matches" "a long GKE context is compared on the cluster name"
+gke_chaos "$example" --execute
+expect 0 "Hypothesis HELD." "a real run works with it, confirmed with the cluster name"
+check "and the result file names the cluster alone" test "$(field "$(result_json)" 'r["cluster"]')" = "$cluster"
+gke_state "gke_example.com:${gke_project}_europe-north1_${cluster}"
+gke_chaos "$example"
+expect 0 "Cluster      multi-cloud-sre-dev (matches" "and so is one of a regional cluster in a project with a domain"
+
+# The pattern is checked on the cluster name alone, on both clouds: a project or a location that ends in -dev does not make it a dev cluster.
+for context in "arn:aws:eks:eu-north-1:123456789012:cluster/multi-cloud-sre-prod" "gke_${gke_project}_europe-north1-a_multi-cloud-sre-prod" \
+  "gke_${gke_project}-dev_europe-north1-a_multi-cloud-sre-prod" multi-cloud-sre-prod; do
+  kind="${context%%[:_]*}"
+  gke_state "$context"
+  gke_chaos "$example"
+  expect 1 "the cluster 'multi-cloud-sre-prod' does not match the pattern" "a dry run on a cluster that is not dev is refused ($kind)"
+  echo multi-cloud-sre-prod > "$work/stdin"
+  gke_chaos "$example" --execute
+  expect 1 "the cluster 'multi-cloud-sre-prod' does not match the pattern" "a real run on it too ($kind)"
+  gke_chaos --cleanup --execute
+  expect 1 "the cluster 'multi-cloud-sre-prod' does not match the pattern" "and a cleanup ($kind)"
+  check "nothing was changed or asked of Prometheus ($kind)" test "$(changes)" = 0 -a ! -e "$state/prom.log"
+done
+
+for context in "gke_${gke_project}" "gke_${gke_project}_europe-north1-a" "gke_${gke_project}_europe-north1-a_" "gke_${gke_project}_europe-north1-a_my_cluster-dev"; do
+  gke_state "$context"
+  gke_chaos "$example"
+  expect 1 "refused: the kubectl context starts with gke_ but is not gke_<project>_<location>_<cluster>" "a gke_ context with $(awk -F_ '{ print NF }' <<< "$context") parts is refused, not guessed at"
+done
+
+# kubectl puts the context in its own message when it is gone, and Python puts the command line in the message of a timeout.
+gke_state
+: > "$state/context-gone"
+gke_chaos --cleanup
+expect 1 'context "multi-cloud-sre-dev" does not exist' "a kubectl error that names the context is shown with the cluster name"
+gke_state
+: > "$state/slow"
+PATH="$fakes:$PATH" FAKE_STATE="$state" KUBECONFIG="$work/kubeconfig" "$py" - "$gke_context" > "$work/out" 2>&1 << 'PYEND' || true
+import importlib.util
+import sys
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("chaos_run", "scripts/chaos-run.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.Kube(sys.argv[1], None)._run(["get", "nodes"], timeout=0.2)
+PYEND
+cat "$work/out" >> "$work/gke-output"
+check "a kubectl that does not answer is reported without its command line" grep -q 'RuntimeError: kubectl get nodes did not answer within 0.2s' "$work/out"
+check "no output and no result file of these runs has the project, the account or a long context name in it" test -s "$work/gke-output" -a "$(grep -c -E "$gke_project|123456789012|gke_[a-z]" "$work/gke-output")" = 0
 
 new_state
 edit_cluster 's["nodes"][2]["ready"] = False; s["nodes"][1]["ready"] = False'
@@ -832,6 +898,43 @@ expect 0 "The load is stopped on the cluster multi-cloud-sre-dev." "stop removes
 check "nothing of the load helper is left" test "$(cluster_query 'len([p for p in s["pods"] if p["name"] == "chaos-load"]) + len([n for n in s["networkpolicies"] if n["name"].startswith("chaos-")])')" = 0
 load status
 expect 1 "No load pod on the cluster multi-cloud-sre-dev." "status after stop says there is none"
+
+# The contexts of both clouds, as for chaos-run.sh above: the pattern sees the cluster name alone and nothing else of the context is printed.
+: > "$work/load-output"
+load_as() {
+  # load_as ARGS...: load, with what it printed kept in load-output.
+  load "$@"
+  cat "$work/out" >> "$work/load-output"
+}
+for context in "arn:aws:eks:eu-north-1:123456789012:cluster/$cluster" "$gke_context" "gke_example.com:${gke_project}_europe-north1_${cluster}"; do
+  kind="${context%%[:_]*}, $(awk -F_ '{ print NF }' <<< "$context") parts"
+  gke_state "$context"
+  load_as start --duration 120
+  expect 0 "The load is running on the cluster multi-cloud-sre-dev:" "start works with a long context and names the cluster alone ($kind)"
+  check "kubectl is given the whole context ($kind)" grep -qF "\"context\": \"$context\"" "$state/kubectl.log"
+  load_as status
+  expect 0 "is there on the cluster multi-cloud-sre-dev (phase" "so does status ($kind)"
+  load_as stop
+  expect 0 "The load is stopped on the cluster multi-cloud-sre-dev." "and stop ($kind)"
+  : > "$state/context-gone"
+  load_as stop
+  expect 1 'context "multi-cloud-sre-dev" does not exist' "a kubectl error that names the context is shown with the cluster name, and fails the command ($kind)"
+done
+for context in "arn:aws:eks:eu-north-1:123456789012:cluster/multi-cloud-sre-prod" "gke_${gke_project}-dev_europe-north1-a_multi-cloud-sre-prod"; do
+  for action in start status stop; do
+    gke_state "$context"
+    load_as "$action"
+    expect 1 "the cluster 'multi-cloud-sre-prod' does not match the pattern" "$action on a cluster that is not dev is refused (${context%%[:_]*})"
+    check "and kubectl was asked for nothing but the context" test "$(wc -l < "$state/kubectl.log" | tr -d ' ')" = 1
+  done
+done
+for context in "gke_${gke_project}" "gke_${gke_project}_europe-north1-a" "gke_${gke_project}_europe-north1-a_" "gke_${gke_project}_europe-north1-a_my_cluster-dev"; do
+  gke_state "$context"
+  load_as start
+  expect 1 "the kubectl context starts with gke_ but is not gke_<project>_<location>_<cluster>" "a gke_ context with $(awk -F_ '{ print NF }' <<< "$context") parts is refused by the load helper too"
+done
+check "none of these runs printed the project, the account or a long context name" test -s "$work/load-output" -a "$(grep -c -E "$gke_project|123456789012|gke_[a-z]" "$work/load-output")" = 0
+new_state
 
 new_state
 edit_cluster 's["context"] = "prod-eu-1"'
