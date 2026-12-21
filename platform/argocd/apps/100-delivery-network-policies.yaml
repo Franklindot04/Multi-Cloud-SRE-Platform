@@ -1,11 +1,11 @@
 ---
 # Default-deny network policies for the argo-rollouts namespace and the allow rules of the controller. Wave 19: after the controller (wave
-# 18). Only EKS clusters get it. The VPC CNI network policy agent matches egress against Service addresses, so the chart allows the Service
-# range (DNS, the API server and the Prometheus query port that the canary analysis uses) on the ports it needs. The controller has no
-# webhook, so no rule takes the VPC range. The Service range comes from the cluster annotation
-# platform.example/service-cidr (written by scripts/bootstrap-argocd.sh), never from Git. Inside the Application the allow rules are
-# applied (sync wave -2) before the deny (wave -1), so a deny
-# never lands without them.
+# 18). On EKS and GKE; the value file of the cloud picks the shape of the rules. On EKS the chart allows the Service range (DNS, the API
+# server and the Prometheus query port that the canary analysis uses) on the ports it needs, because the VPC CNI matches egress against
+# Service addresses. On GKE the pod selectors are enough, and the API server is reached by the control plane range. The controller has no
+# webhook, so no rule takes the VPC range. The ranges come from the cluster annotations platform.example/service-cidr and
+# platform.example/control-plane-cidr (written by scripts/bootstrap-argocd.sh), never from Git. Inside the Application the allow rules
+# are applied (sync wave -2) before the deny (wave -1), so a deny never lands without them.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -22,7 +22,6 @@ spec:
           matchLabels:
             platform.example/managed: "true"
             platform.example/progressive-delivery: "true"
-            platform.example/cloud: aws
   template:
     metadata:
       name: 'delivery-network-policies-{{ .nameNormalized }}'
@@ -40,9 +39,15 @@ spec:
           releaseName: delivery-network-policies
           valueFiles:
             - values.yaml
+            - 'values-{{ index .metadata.labels "platform.example/cloud" }}.yaml'
           parameters:
             - name: serviceCidr
               value: '{{ index .metadata.annotations "platform.example/service-cidr" }}'
+              forceString: true
+            # The range of the GKE control plane, for the rules to the API server. Only a GKE cluster has the annotation; it is empty on
+            # EKS, where the chart does not use it, and on GKE the chart refuses to render without it.
+            - name: controlPlaneCidr
+              value: '{{ default "" (index .metadata.annotations "platform.example/control-plane-cidr") }}'
               forceString: true
       destination:
         server: '{{ .server }}'

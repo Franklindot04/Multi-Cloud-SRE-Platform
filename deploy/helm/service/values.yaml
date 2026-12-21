@@ -214,18 +214,22 @@ networkPolicy:
   # scripts/bootstrap-argocd.sh from the Terraform output service_cidr_block), is never committed, and the chart refuses to
   # render without it.
   serviceCidr: ""
-  # Set to false on a network plugin that matches egress after the address is translated (for example GKE Dataplane V2):
-  # the Service range is then neither needed nor used.
+  # Set to false on a network plugin that matches egress after the address is translated: the Service range is then neither
+  # needed nor used. values/cloud-gcp.yaml does it for GKE Dataplane V2 (ADR-0032).
   matchServiceAddresses: true
   # Where traffic from a load balancer comes from, normally the VPC CIDR. Needed (and required) when the ingress is
   # enabled, because the load balancer sends traffic straight to the pod IPs. Never set from Git: Argo CD passes it
-  # from the cluster.
+  # from the cluster. On GKE an external load balancer and every health check come from Google's published ranges, not from
+  # the VPC (local.health_check_ranges in infra/terraform/modules/gcp-network), and an internal one from the proxy-only subnet.
   ingressCidrs: []
   # DNS: the pods of the cluster DNS service.
   dns:
     namespace: kube-system
     podLabels:
       k8s-app: kube-dns
+    # The pods of a DNS cache on the nodes, when DNS queries end at them. Empty where there is none, or where it is on the host
+    # network. values/cloud-gcp.yaml sets it for NodeLocal DNSCache.
+    nodeLocalPodLabels: {}
   # Prometheus scrapes the metrics port (the service port) of every service from here.
   prometheus:
     namespace: observability

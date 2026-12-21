@@ -5,25 +5,41 @@
 # must work; see docs/runbooks/network-policies.md.
 enabled: true
 
+# Which network plugin the rules are written for: aws (the VPC CNI on EKS) or gcp (Dataplane V2 on GKE). Argo CD adds the value file of
+# the cluster's cloud (values-aws.yaml or values-gcp.yaml). The two match addresses differently, so some rules have another
+# shape; which pods may talk to each other is the same (docs/adr/0032-network-policies-on-dataplane-v2.md).
+cloud: aws
+
 namespace: kyverno
 
 # The address range of the cluster's Services. The VPC CNI network policy agent matches an egress rule against the address the
 # pod connects to, which for a Service (the Kubernetes API, the cluster DNS) is its ClusterIP, translated to a pod only
 # afterwards. So the API server is reached by port 443 to this range (the Service "kubernetes"), and DNS gets it next to the
 # DNS pods. Argo CD passes it from the cluster annotation platform.example/service-cidr, which scripts/bootstrap-argocd.sh
-# writes from the Terraform output service_cidr_block. It is never committed, and the chart refuses to render without it.
+# writes from the Terraform output service_cidr_block. It is never committed, and with cloud: aws the chart refuses to
+# render without it.
 serviceCidr: ""
+
+# The address range of the GKE control plane, for the API server with cloud: gcp. There the Service "kubernetes" is translated to an
+# address in this range before the policy is evaluated, so TCP 443 to this range takes the place of the Service range.
+# Argo CD passes it from the cluster annotation platform.example/control-plane-cidr (Terraform output master_ipv4_cidr). It is
+# never committed, and with cloud: gcp the chart refuses to render without it. Not used with cloud: aws.
+controlPlaneCidr: ""
 
 # The address range of the VPC, for the one thing that reaches the pods from outside the cluster network: the API server calls
 # the admission webhook from its own network interfaces, which are in the VPC subnets, and connects to the pod, so the source
 # is an address in the VPC. Argo CD passes it from the cluster annotation platform.example/vpc-cidr (Terraform output
-# vpc_cidr_block). It is never committed, and the chart refuses to render without it.
+# vpc_cidr_block). It is never committed, and the chart refuses to render without it. With
+# cloud: gcp it is not a source: it is one of the ranges that the internet rule leaves out (internetEgress).
 vpcCidr: ""
 
 dns:
   namespace: kube-system
   podLabels:
     k8s-app: kube-dns
+  # The pods of NodeLocal DNSCache, which answer in place of kube-dns on GKE. Only used with cloud: gcp.
+  nodeLocalPodLabels:
+    k8s-app: node-local-dns
 
 # Where Prometheus runs. It scrapes the metrics port of every controller, by pod address.
 prometheus:
@@ -52,6 +68,13 @@ pods:
 webhook:
   port: 9443
   pods: [admission, cleanup]
+
+# The pods the GKE control plane reaches the cluster through. With cloud: gcp a webhook call comes from one of them and not from an
+# address of the API server, so the webhook port accepts these pods in place of the VPC range.
+konnectivity:
+  namespace: kube-system
+  podLabels:
+    k8s-app: konnectivity-agent
 
 # Every controller serves its metrics on this port.
 metricsPort: 8000
@@ -90,3 +113,13 @@ apiAccess:
 internetEgress:
   pods: [admission]
   port: 443
+  # With cloud: gcp the rule cannot be 0.0.0.0/0 with exceptions: a range that holds the address of one node can open every node, whatever
+  # the exceptions say. The chart computes the ranges that are left when these, vpcCidr and controlPlaneCidr are cut out of the address
+  # space (templates/_ranges.tpl): the private and shared ranges, link-local, and multicast and reserved addresses.
+  notInternet:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+    - 224.0.0.0/3

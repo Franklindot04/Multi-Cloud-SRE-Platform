@@ -29,7 +29,7 @@ The definitions do not depend on where the hub is. The ApplicationSets select cl
   - Keep one hub per cluster: accept two user interfaces, and roll out across clouds by some means other than one Argo CD.
 
   Nothing in this decision favours either one, because no ApplicationSet or label depends on it.
-- The network policy charts for `data`, `observability`, `kyverno` and `argo-rollouts` still select EKS clusters only. Until they support GKE, the bootstrap warns which namespaces have no default deny.
+- The network policy charts for `data`, `observability`, `kyverno` and `argo-rollouts` selected EKS clusters only when this was decided. They support GKE since [ADR-0032](0032-network-policies-on-dataplane-v2.md), and the warning of the bootstrap about them is gone.
 
 ## Alternatives considered
 

@@ -5,6 +5,11 @@
 # must work; see docs/runbooks/network-policies.md.
 enabled: true
 
+# Which network plugin the rules are written for: aws (the VPC CNI on EKS) or gcp (Dataplane V2 on GKE). Argo CD adds the value file of
+# the cluster's cloud (values-aws.yaml or values-gcp.yaml). The two match addresses differently, so some rules have another
+# shape; which pods may talk to each other is the same (docs/adr/0032-network-policies-on-dataplane-v2.md).
+cloud: aws
+
 namespace: data
 
 # The address range of the cluster's Services. The VPC CNI network policy agent matches an egress rule against the address the
@@ -12,15 +17,24 @@ namespace: data
 # ClusterIP, translated to a pod only afterwards. So the API server is reached by port 443 to this range, not to the VPC range
 # (the API is the Service "kubernetes"), and every egress to a Service gets this range as a second peer next to the pod
 # selector. Argo CD passes it from the cluster secret (the annotation platform.example/service-cidr, written by
-# scripts/bootstrap-argocd.sh from the Terraform output service_cidr_block). It is never committed, and the chart refuses to
-# render without it.
+# scripts/bootstrap-argocd.sh from the Terraform output service_cidr_block). It is never committed, and with cloud: aws the chart
+# refuses to render without it.
 serviceCidr: ""
+
+# The address range of the GKE control plane, for the API server with cloud: gcp. There the Service "kubernetes" is translated to an
+# address in this range before the policy is evaluated, so TCP 443 to this range takes the place of the Service range.
+# Argo CD passes it from the cluster annotation platform.example/control-plane-cidr (Terraform output master_ipv4_cidr). It is
+# never committed, and with cloud: gcp the chart refuses to render without it. Not used with cloud: aws.
+controlPlaneCidr: ""
 
 # The cluster DNS pods.
 dns:
   namespace: kube-system
   podLabels:
     k8s-app: kube-dns
+  # The pods of NodeLocal DNSCache, which answer in place of kube-dns on GKE. Only used with cloud: gcp.
+  nodeLocalPodLabels:
+    k8s-app: node-local-dns
 
 # Pods of the sample services, which are the only clients of the data layer (namespace shop, label part-of sre-sample).
 services:

@@ -172,11 +172,14 @@ The observability charts (platform/observability) add checks on the rendered out
                       in a SOURCE (service code), leave the operational routes out of every gateway HTTP selector, leave
                       client errors out of the availability SLI, and use a histogram threshold (le) that is a bucket
                       boundary of the services' histogram
-  network-policies LABEL
+  network-policies LABEL [aws|gcp]
                       the rendered policies of a namespace or a release: every pod (Deployment, StatefulSet, Job) is
                       selected by a default deny for Ingress and Egress that lists no rule, every allow has a sync wave
                       lower than the deny it goes with, and no rule is empty, without ports, or open to a whole range (the one exception: an
-                      egress policy with the annotation platform.example/internet-egress, which says why, and TCP 443 only)
+                      egress policy with the annotation platform.example/internet-egress, which says why, and TCP 443 only).
+                      A range wider than a /8 counts as open. With gcp one rule without a peer is accepted: egress of the Prometheus
+                      pods on TCP 10250, with the reason in the annotation platform.example/any-destination (the kubelets, which no
+                      peer identifies on Dataplane V2)
   kyverno LABEL APPSET
                       the Kyverno render (with --include-crds) is safe and small: the four controllers have requests and
                       limits and request under 600m CPU and 1Gi of memory with their replicas; the webhooks fail open
@@ -201,7 +204,8 @@ The observability charts (platform/observability) add checks on the rendered out
 
 The per-chart checks read a multi-document YAML stream (the output of `helm template`) on stdin.
 
-Usage: helm template ... | chart-contract-check.py hooks|secret-jobs|postgres-gate|restricted|ephemeral|grafana-admin|digest-pinned|loki|tempo|alertmanager|grafana-datasources|alloy|network-policies LABEL
+Usage: helm template ... | chart-contract-check.py hooks|secret-jobs|postgres-gate|restricted|ephemeral|grafana-admin|digest-pinned|loki|tempo|alertmanager|grafana-datasources|alloy LABEL
+       helm template ... | chart-contract-check.py network-policies LABEL [aws|gcp]
        helm template ... --include-crds | chart-contract-check.py kyverno LABEL APPLICATIONSET_FILE
        helm template ... | chart-contract-check.py policies LABEL audit|enforce IMAGES_YAML VERIFY_SCRIPT
        helm template ... | chart-contract-check.py policy-labels LABEL NAMESPACE...
@@ -2091,12 +2095,38 @@ def internet_egress_ok(policy, direction, rule):
     )
 
 
-def check_network_policies(docs, label):
+PROMETHEUS_PODS = {
+    "app.kubernetes.io/name": "prometheus",
+    "operator.prometheus.io/name": "kube-prometheus-stack-prometheus",
+}
+
+
+def kubelet_rule_ok(policy, direction, rule, cloud):
+    """True for the one rule that may have no peer: on GKE, egress of the Prometheus pods on TCP 10250 (the kubelets), in a policy
+    that says why in the annotation platform.example/any-destination."""
+    return (
+        cloud == "gcp"
+        and direction == "egress"
+        and (policy.get("metadata") or {}).get("namespace") == "observability"
+        and (policy.get("spec") or {}).get("podSelector") == {"matchLabels": PROMETHEUS_PODS}
+        and bool(annotations(policy).get("platform.example/any-destination", "").strip())
+        and rule.get("ports") in ([{"protocol": "TCP", "port": 10250}], [{"port": 10250}])
+    )
+
+
+def is_open_range(cidr):
+    """True for a range wider than a /8: 0.0.0.0/0, and the halves and quarters that add up to it."""
+    prefix = cidr.rpartition("/")[2]
+    return "." in cidr and prefix.isdigit() and int(prefix) < 8 or cidr.endswith("/0")
+
+
+def check_network_policies(docs, label, cloud="aws"):
     """Network policies: a deny for every pod, allows that come first, nothing open to the world.
 
     Every pod template (Deployment, StatefulSet, Job) in the render with a policy-controlled namespace must be selected by
     a policy that denies Ingress and Egress and lists no rule; every allow has a sync wave lower than the deny it goes
-    with; no rule opens a whole address range or allows everything.
+    with; no rule opens a whole address range or allows everything. The exceptions are the internet rule and, with cloud "gcp",
+    the kubelet rule of Prometheus.
     """
     problems = []
     policies = [d for d in docs if d["kind"] == "NetworkPolicy"]
@@ -2132,11 +2162,11 @@ def check_network_policies(docs, label):
                     continue
                 if not rule.get("ports"):
                     problems.append("{}: {} has an {} rule without ports".format(label, name_of(d), direction))
-                if not rule.get(peer_key):
+                if not rule.get(peer_key) and not kubelet_rule_ok(d, direction, rule, cloud):
                     problems.append("{}: {} has an {} rule without a {}, which allows every address".format(label, name_of(d), direction, peer_key))
                 for peer in rule.get(peer_key) or []:
                     cidr = (peer.get("ipBlock") or {}).get("cidr", "")
-                    if cidr.endswith("/0") and not internet_egress_ok(d, direction, rule):
+                    if is_open_range(cidr) and not internet_egress_ok(d, direction, rule):
                         problems.append("{}: {} allows the whole range {}".format(label, name_of(d), cidr))
 
     namespaces = {(d.get("metadata") or {}).get("namespace") for d in policies}
@@ -3063,6 +3093,8 @@ def main(argv):
     }
     if len(argv) == 3 and argv[1] in per_chart:
         problems = per_chart[argv[1]](load_stdin(), argv[2])
+    elif len(argv) == 4 and argv[1] == "network-policies" and argv[3] in ("aws", "gcp"):
+        problems = check_network_policies(load_stdin(), argv[2], argv[3])
     elif len(argv) >= 6 and argv[1] == "dashboards":
         problems = check_dashboards(load_stdin(), argv[2], argv[3], argv[4], argv[5:])
     elif len(argv) >= 4 and argv[1] == "slo-rules":

@@ -8,7 +8,8 @@
 #   4. shellcheck on scripts/*.sh
 #   5. a render test: every path and values file an Application or ApplicationSet refers to must
 #      exist, every project must be defined, and every templated Helm parameter must change the
-#      rendered output of the chart it targets (which catches misspelt parameter names)
+#      rendered output of the chart it targets (which catches misspelt parameter names), in at least one of the
+#      clouds the file selects: the values of a cloud may switch off what a parameter feeds
 #      and none of those paths, nor any file under them, may be matched by a .gitignore rule
 #      (scripts/gitignore-match.sh: file reads and pattern matching only; see its header for the limits)
 #
@@ -200,6 +201,8 @@ $val" ;;
     # Templated value file names resolve to the cloud(s) the file selects; default to both.
     [ -n "$clouds" ] || clouds=" aws gcp"
     set_args=""
+    rendered_clouds=""
+    : > "$work/no-effect.txt"
     for cloud in $clouds; do
       values_args=""
       while IFS= read -r vf; do
@@ -242,6 +245,11 @@ EOF
           *.enabled)
             set_args="$set_args --set $pname=true"
             ;;
+          *Cidr)
+            # An address range gets a range (a documentation address per parameter), because a chart may compute with it.
+            set_args="$set_args --set-string $pname=192.0.2.$i/32"
+            tokens="$tokens 192.0.2.$i/32=$pname"
+            ;;
           *)
             set_args="$set_args --set-string $pname=ARGOCD_CHECK_TOKEN_$i"
             tokens="$tokens ARGOCD_CHECK_TOKEN_$i=$pname"
@@ -263,13 +271,19 @@ EOF
         status=1
         continue
       fi
+      rendered_clouds="$rendered_clouds $cloud"
       for entry in $tokens; do
-        if ! grep -qF "${entry%%=*}" "$work/param-render.yaml"; then
-          echo "    $f [$cloud]: parameter '${entry#*=}' has no effect on the rendered chart (misspelt name?)"
-          status=1
-        fi
+        grep -qF "${entry%%=*}" "$work/param-render.yaml" || echo "${entry#*=}" >> "$work/no-effect.txt"
       done
     done
+    # A parameter that had no effect in any render.
+    while read -r times pname; do
+      [ "$times" = "$(printf '%s\n' "$rendered_clouds" | wc -w | tr -d ' ')" ] || continue
+      echo "    $f [${rendered_clouds# }]: parameter '$pname' has no effect on the rendered chart (misspelt name?)"
+      status=1
+    done << EOF
+$(sort "$work/no-effect.txt" | uniq -c)
+EOF
   done
   ignored="$(sort -u "$refs" | ./scripts/gitignore-match.sh)"
   if [ -n "$ignored" ]; then

@@ -33,6 +33,7 @@ enforced: [shop, data, observability, kyverno, external-secrets, argo-rollouts]
 endpoints:
   api-server:
     ip: 203.0.113.1
+    kind: service
     source: >-
       the API server as pods reach it: the Service "kubernetes", whose ClusterIP is the first address of the Service range
   api-server-eni:
@@ -42,6 +43,7 @@ endpoints:
       API server (it follows the endpoints of the Service "kubernetes")
   kubelet:
     ip: 192.0.2.20
+    kind: node
     source: a node, which is an address inside the VPC range
   vpc-client:
     ip: 192.0.2.50
@@ -49,6 +51,42 @@ endpoints:
   internet:
     ip: 198.51.100.7
     source: an address outside the VPC range (documentation range)
+
+# What is different on another dataplane (the --dataplane option of the evaluator). Everything not listed here is the same, and nothing
+# here applies to aws-vpc-cni, the default. The reasons are in docs/adr/0032-network-policies-on-dataplane-v2.md.
+dataplanes:
+  gke-dataplane-v2:
+    # The namespaces whose policies support GKE. Only the flows that start or end in one of them are evaluated.
+    enforced: [shop, data, observability, kyverno, argo-rollouts]
+    # Namespaces a GKE cluster does not have: the bootstrap refuses the External Secrets Operator there. Flows with their pods are left out.
+    absent: [external-secrets]
+    endpoints:
+      # The Service "kubernetes" is translated to the address of the control plane before the policy is evaluated. The control plane has its
+      # own range (platform.example/control-plane-cidr), outside the node, pod and Service ranges; 198.51.100.16/28 stands for it.
+      api-server:
+        ip: 198.51.100.18
+        source: the internal endpoint of the control plane, which the Service "kubernetes" is translated to
+      api-server-eni:
+        ip: 198.51.100.18
+        source: the same address, for a client that follows the endpoints of the Service "kubernetes"
+      private-node:
+        ip: 10.0.0.20
+        kind: node
+        source: >-
+          a node in a private range that is not the VPC range the charts get, to show that the internet rule stays away from every
+          private range and not only from the one it is told about
+    pods:
+      - name: kube-system/node-local-dns
+        labels: {k8s-app: node-local-dns}
+        source: >-
+          the NodeLocal DNSCache DaemonSet, on by default in GKE Standard from 1.34.1-gke.3720000; Dataplane V2 redirects a query for the
+          Service kube-dns to the cache pod of the node, which is not on the host network
+      - name: kube-system/konnectivity-agent
+        labels: {k8s-app: konnectivity-agent}
+        source: the agents the GKE control plane reaches pods through (webhooks, kubectl port-forward and exec)
+    names:
+      node-local-dns: kube-system/node-local-dns
+      konnectivity-agent: kube-system/konnectivity-agent
 
 # Pods that charts do not render (the operators create them), pods of namespaces that are not ours, and a few that exist to
 # be denied. A pod that a chart also renders is cross-checked: the labels declared here must be on the rendered pod.
@@ -252,7 +290,8 @@ names:
 
 # Flows. A row says that "from" (one name or a list) opens a connection to "to" (one name or a list) on each of "ports"
 # (protocol TCP unless it says otherwise), and that it is expected to be allowed or denied. "profiles" is the values profile
-# of the services the row applies to (data by default; memory is the profile without the data layer).
+# of the services the row applies to (data by default; memory is the profile without the data layer). "dataplanes" limits a row to
+# some dataplanes (all of them by default).
 flows:
   # --- DNS: every pod of the three namespaces may ask the cluster DNS, over UDP and TCP ---
   - from: [gateway, orders, payments, notifier, postgres, postgres-2, valkey, rabbitmq, data-secrets-job, pg-gate-job, prometheus,
@@ -278,6 +317,32 @@ flows:
     expect: allow
     via: [service, pod]
     note: DNS over TCP
+
+  - from: [gateway, orders, payments, notifier]
+    to: node-local-dns
+    ports: [53]
+    protocol: UDP
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: service
+    note: a query for the DNS Service ends at the cache pod of the node when NodeLocal DNSCache is on
+  - from: [gateway, orders, payments, notifier]
+    to: node-local-dns
+    ports: [53]
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: service
+    note: the same over TCP
+  - from: [orders-migrate, payments-migrate]
+    to: node-local-dns
+    ports: [53]
+    protocol: UDP
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: service
+    note: DNS for the migration Jobs through the cache
 
   # --- shop: the request path ---
   - {from: gateway, to: orders, port: 8081, profiles: [data, memory], expect: allow, via: service, note: the gateway proxies orders}
@@ -459,6 +524,27 @@ flows:
     expect: deny
     note: nothing from outside the cluster is allowed in (the load balancer rule exists only with the ingress)
   - {from: [orders, payments], to: collector, ports: [4318, 8888], expect: deny, note: only OTLP/gRPC is open on the Collector}
+  - from: [gateway, orders, payments, notifier]
+    to: node-local-dns
+    ports: [8080, 9253, 9353]
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the services may ask the DNS cache, not read its metrics or health ports
+  - from: konnectivity-agent
+    to: [gateway, orders, payments, notifier]
+    ports: [8080, 8081, 8082, 8083]
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the services have no webhook, so nothing the control plane tunnels in reaches them
+  - from: kubelet
+    to: [gateway, orders, payments, notifier]
+    ports: [8080, 8081, 8082, 8083]
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: a node other than the pod's own, or a pod on the host network; the probes of the pod's own node are always let in
 
   # --- denied at the destination: the source may open the port to the Service range, the pod behind it refuses ---
   - {from: gateway, to: [postgres, postgres-2], port: 5432, expect: deny, via: service, note: the gateway has no egress to the data layer}
@@ -579,7 +665,13 @@ flows:
     ports: [8080, 8081, 8083, 5432, 5672]
     expect: deny
     note: the service reads object state from the API, never from the workloads
-  - {from: remediation, to: [internet, vpc-client, kubelet, api-server-eni], port: 443, expect: deny, note: no node, nothing outside}
+  - {from: remediation, to: [internet, vpc-client, kubelet], port: 443, expect: deny, note: no node, nothing outside}
+  - from: remediation
+    to: api-server-eni
+    port: 443
+    dataplanes: [aws-vpc-cni]
+    expect: deny
+    note: the API is reached through its Service only (on GKE both are the control plane address, which is allowed)
   - from: [grafana, prometheus, loki, collector, gateway, orders, obs-stray]
     to: remediation
     port: 8080
@@ -653,6 +745,7 @@ flows:
   - from: api-server-eni
     to: [kyverno-admission, kyverno-cleanup]
     port: 9443
+    dataplanes: [aws-vpc-cni]
     expect: allow
     via: pod
     note: the API server calls the admission and cleanup webhooks from its interfaces in the VPC, straight to the pod
@@ -678,10 +771,16 @@ flows:
     expect: deny
     note: only the admission controller reaches the internet
   - from: kyverno-admission
-    to: [vpc-client, api-server-eni, kubelet]
+    to: [vpc-client, kubelet]
     ports: [443, 10250]
     expect: deny
     note: the internet rule leaves out the VPC range, which has its own rules
+  - from: kyverno-admission
+    to: api-server-eni
+    ports: [443, 10250]
+    dataplanes: [aws-vpc-cni]
+    expect: deny
+    note: the interfaces of the API server are in the VPC range (on GKE they have the address the API rule allows)
   - from: [gateway, orders, payments, notifier]
     to: [kyverno-admission, kyverno-cleanup]
     ports: [9443, 443, 8000]
@@ -942,10 +1041,16 @@ flows:
     expect: deny
     note: the controller has no egress to the internet (no notifications, no plugins downloaded)
   - from: rollouts-controller
-    to: [vpc-client, api-server-eni, kubelet]
+    to: [vpc-client, kubelet]
     ports: [443, 10250]
     expect: deny
     note: the Service range has its own rule; the VPC range is not open
+  - from: rollouts-controller
+    to: api-server-eni
+    ports: [443, 10250]
+    dataplanes: [aws-vpc-cni]
+    expect: deny
+    note: the same for the interfaces of the API server (on GKE they have the address the API rule allows)
   - from: rollouts-controller
     to: [gateway, orders, payments, notifier, postgres, valkey, rabbitmq, kyverno-admission, eso-controller]
     ports: [443, 8080, 8081, 5432, 6379, 5672, 9443, 8090]
@@ -1015,3 +1120,100 @@ flows:
     expect: deny
     via: pod
     note: Prometheus is the only pod of the observability namespace that reaches the controller
+
+  # --- GKE Dataplane V2 only: what the rules for data, observability, kyverno and argo-rollouts have to do differently there ---
+  - from: [postgres, postgres-2, valkey, valkey-2, rabbitmq, rabbitmq-2, data-secrets-job, pg-gate-job, prometheus, alertmanager,
+           prometheus-operator, grafana, ksm, collector, loki, alloy, tempo, obs-secrets-job, remediation, kyverno-admission,
+           kyverno-background, kyverno-cleanup, kyverno-reports, kyverno-migrate-job, rollouts-controller]
+    to: node-local-dns
+    port: 53
+    protocol: UDP
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: service
+    note: a query for the DNS Service ends at the cache pod of the node when NodeLocal DNSCache is on
+  - from: [postgres, valkey, rabbitmq, prometheus, grafana, alloy, remediation, kyverno-admission, kyverno-background, kyverno-cleanup,
+           kyverno-reports, rollouts-controller]
+    to: node-local-dns
+    port: 53
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: service
+    note: the same over TCP
+  - from: [postgres, valkey, rabbitmq, prometheus, grafana, remediation, kyverno-admission, rollouts-controller]
+    to: node-local-dns
+    ports: [8080, 9253, 9353]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the pods may ask the DNS cache, not read its metrics or health ports
+  - from: konnectivity-agent
+    to: [kyverno-admission, kyverno-cleanup]
+    port: 9443
+    profiles: [data, memory]
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    via: pod
+    note: the API server calls the admission and cleanup webhooks through the Konnectivity tunnel, which ends at an agent pod
+  - from: [api-server-eni, kubelet, private-node, vpc-client]
+    to: [kyverno-admission, kyverno-cleanup]
+    port: 9443
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the webhook port names the agents and no range, neither the control plane's nor the nodes'
+  - from: konnectivity-agent
+    to: [kyverno-admission, kyverno-cleanup]
+    ports: [443, 8000, 8080]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the webhook port is the container port 9443 and nothing else
+  - from: konnectivity-agent
+    to: [kyverno-background, kyverno-reports, kyverno-stray, postgres, valkey, rabbitmq, prometheus, grafana, loki, remediation,
+         rollouts-controller]
+    ports: [9443, 5432, 6379, 5672, 9090, 3000, 3100, 8080, 8090]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: nothing else in these namespaces serves a webhook, so nothing the control plane tunnels in reaches it
+  - from: kubelet
+    to: [postgres, valkey, rabbitmq, prometheus, grafana, loki, remediation, kyverno-background, rollouts-controller]
+    ports: [5432, 6379, 5672, 9090, 3000, 3100, 8080, 8000, 8090]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: a node other than the pod's own, or a pod on the host network; the probes of the pod's own node are always let in
+  - {from: prometheus, to: private-node, port: 10250, dataplanes: [gke-dataplane-v2], expect: allow, note: any node's kubelet}
+  - from: prometheus
+    to: [kubelet, private-node]
+    ports: [22, 443, 10255, 10256]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the kubelet port is the only one that is open towards the nodes
+  - from: prometheus
+    to: internet
+    port: 10250
+    dataplanes: [gke-dataplane-v2]
+    expect: allow
+    note: >-
+      a known overlap, kept in the matrix so that it is not forgotten: no peer means every destination, so the kubelet rule also lets
+      Prometheus open 10250 to addresses outside the cluster
+  - from: prometheus
+    to: [gateway, orders, postgres, rabbitmq, valkey, grafana, loki, alertmanager, remediation, kyverno-admission, kyverno-reports,
+         rollouts-controller, obs-stray, data-stray]
+    port: 10250
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the same rule opens 10250 to pods on the Prometheus side, and the pods refuse it
+  - from: [alertmanager, prometheus-operator, grafana, ksm, collector, loki, alloy, tempo, obs-secrets-job, remediation, obs-stray,
+           postgres, valkey, rabbitmq, data-secrets-job, kyverno-admission, kyverno-background, kyverno-cleanup, kyverno-reports,
+           rollouts-controller]
+    to: [kubelet, private-node]
+    ports: [443, 10250]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: only Prometheus has a rule that reaches the nodes, and the internet rule of the admission controller holds no node address
+  - from: [postgres, rabbitmq, grafana, kyverno-admission, kyverno-background, rollouts-controller, remediation]
+    to: api-server
+    ports: [80, 6443, 10250, 8132]
+    dataplanes: [gke-dataplane-v2]
+    expect: deny
+    note: the API rule is TCP 443 to the control plane range and nothing else

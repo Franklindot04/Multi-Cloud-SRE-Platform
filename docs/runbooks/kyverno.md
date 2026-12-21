@@ -21,7 +21,7 @@ Everything is off unless the cluster Secret carries the label `platform.example/
    | Application | Wave | What |
    | --- | --- | --- |
    | `policy-kyverno-*` | 18 | Kyverno: the four controllers and the CRDs, synced server-side |
-   | `policy-network-policies-*` | 19 | Default deny and the allow rules of the `kyverno` namespace (EKS only) |
+   | `policy-network-policies-*` | 19 | Default deny and the allow rules of the `kyverno` namespace |
    | `policy-policies-*` | 20 | The six policies, in Audit |
 
    The network policies Application fails to sync, on purpose, until the cluster Secret has the annotations `platform.example/service-cidr` and `platform.example/vpc-cidr`. The policies Application skips the dry run while the Kyverno CRDs are missing and retries, so the order inside a first sync heals itself.
@@ -142,7 +142,7 @@ The ephemeral container must start as it did before. If it is refused, the messa
 
 ## Network flows
 
-The network policies of the `kyverno` namespace allow: DNS, the Kubernetes API through the Service range on 443 (each controller), the webhook port **9443** of the admission and cleanup controllers from the **VPC range**, Prometheus on **8000**, and TCP **443** to every address except the VPC and Service ranges for the admission controller only. Not run on a cluster; the flows are checked offline by `scripts/network-policies-check.sh`.
+The network policies of the `kyverno` namespace allow: DNS, the Kubernetes API through the Service range on 443 (each controller), the webhook port **9443** of the admission and cleanup controllers from the **VPC range**, Prometheus on **8000**, and TCP **443** to every address except the VPC and Service ranges for the admission controller only. That is the shape on EKS. On GKE the API is reached by the control plane range, the webhook port accepts the `konnectivity-agent` pods, and the internet rule is a list of ranges without the private ones ([ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md#as-built)). Not run on a cluster; the flows are checked offline by `scripts/network-policies-check.sh`.
 
 **The admission controller is unreachable from the API server.** The webhooks fail open, so requests still pass but each one waits for the webhook timeout, and Kyverno applies nothing. Look at:
 
@@ -151,7 +151,8 @@ kubectl --context <EKS_CONTEXT> -n kyverno get networkpolicy
 kubectl --context <EKS_CONTEXT> -n argocd get secret cluster-in-cluster -o jsonpath='{.metadata.annotations.platform\.example/vpc-cidr}'; echo
 ```
 
-- The annotation `platform.example/vpc-cidr` must be the VPC range, because the API server calls the webhook from its own network interfaces in the VPC. A wrong range blocks the call on port 9443.
+- On EKS the annotation `platform.example/vpc-cidr` must be the VPC range, because the API server calls the webhook from its own network interfaces in the VPC. A wrong range blocks the call on port 9443.
+- On GKE the source is a `konnectivity-agent` pod in `kube-system`: see step 7 of the [GKE checks](network-policies.md#on-gke-dataplane-v2).
 - Policies must be programmed on the node: see the [network policy runbook](network-policies.md#see-what-is-being-dropped) for the agent logs.
 
 **Kyverno cannot reach the API server.** The controllers log errors about the API and do not become ready. The rules are `allow-kube-api-*` on the Service range, port 443, and the annotation `platform.example/service-cidr`. See the [network policy runbook](network-policies.md#check-after-an-apply) (DNS first).

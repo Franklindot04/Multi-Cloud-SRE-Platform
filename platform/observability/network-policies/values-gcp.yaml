@@ -1,0 +1,3 @@
+---
+# GKE: the rules for Dataplane V2 (docs/adr/0032-network-policies-on-dataplane-v2.md).
+cloud: gcp

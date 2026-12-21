@@ -82,7 +82,8 @@ contract() {
 }
 helm template kyverno "$kyverno" --namespace kyverno -f "$kyverno/values.yaml" --include-crds > "$work/kyverno.yaml" || status=1
 helm template kyverno "$kyverno" --namespace kyverno -f "$kyverno/values.yaml" -f "$kyverno/values-ha.yaml" --include-crds > "$work/kyverno-ha.yaml" || status=1
-helm template policy-network-policies "$netpol" --namespace kyverno -f "$netpol/ci/aws-params.yaml" > "$work/policies.yaml" || status=1
+helm template policy-network-policies "$netpol" --namespace kyverno -f "$netpol/values-aws.yaml" -f "$netpol/ci/aws-params.yaml" > "$work/policies.yaml" || status=1
+helm template policy-network-policies "$netpol" --namespace kyverno -f "$netpol/values-gcp.yaml" -f "$netpol/ci/gcp-params.yaml" > "$work/policies-gcp.yaml" || status=1
 
 contract restricted "kyverno" "$work/kyverno.yaml"
 contract restricted "kyverno + values-ha.yaml" "$work/kyverno-ha.yaml"
@@ -93,9 +94,12 @@ contract priority "kyverno" "$work/kyverno.yaml" platform-addons-critical Job/ky
 contract priority "kyverno + values-ha.yaml" "$work/kyverno-ha.yaml" platform-addons-critical Job/kyverno-migrate-resources
 contract kyverno "kyverno + values-ha.yaml" "$work/kyverno-ha.yaml" "$appset"
 contract project-fit "kyverno" "$work/kyverno.yaml" "$project" kyverno
-contract project-fit "kyverno-network-policies" "$work/policies.yaml" "$project" kyverno
-contract network-policies "kyverno-network-policies" "$work/policies.yaml"
-contract hooks "kyverno-network-policies" "$work/policies.yaml"
+contract network-policies "kyverno-network-policies [aws]" "$work/policies.yaml" aws
+contract network-policies "kyverno-network-policies [gcp]" "$work/policies-gcp.yaml" gcp
+for render in policies policies-gcp; do
+  contract project-fit "kyverno-network-policies ($render)" "$work/$render.yaml" "$project" kyverno
+  contract hooks "kyverno-network-policies ($render)" "$work/$render.yaml"
+done
 echo "    ran $contracts contract check(s)"
 
 helm template policies "$admission" --namespace kyverno -f "$admission/values.yaml" > "$work/admission.yaml" || status=1

@@ -1,4 +1,5 @@
 {{- if .Values.enabled }}
+{{- $gke := include "np.gke" . }}
 {{- range $name, $labels := .Values.pods }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -31,8 +32,13 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-2"
 spec:
+  {{- if $gke }}
+  # For the analysis of the gateway canary. Prometheus is reached through its Service, which is translated to the pod before the
+  # policy is evaluated; the ingress rule in the observability policies still says who may connect.
+  {{- else }}
   # For the analysis of the gateway canary. Prometheus is reached through its Service, whose ClusterIP the agent sees, so the rule has the
   # Service range next to the Prometheus pods; the ingress rule in the observability policies still says who may connect.
+  {{- end }}
   podSelector:
     matchLabels:
       {{- toYaml (get $.Values.pods $name) | nindent 6 }}
@@ -41,8 +47,10 @@ spec:
   egress:
     - to:
         {{- include "np.peer" (dict "namespace" $.Values.prometheus.namespace "labels" $.Values.prometheus.podLabels) | nindent 8 }}
+        {{- if not $gke }}
         - ipBlock:
             cidr: {{ include "np.serviceCidr" $ }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ $.Values.prometheus.queryPort }}

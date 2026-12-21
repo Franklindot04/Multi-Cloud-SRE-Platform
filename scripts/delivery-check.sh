@@ -71,7 +71,8 @@ contract() {
 }
 helm template argo-rollouts "$controller" --namespace argo-rollouts -f "$controller/values.yaml" -f "$controller/ci/aws-params.yaml" --include-crds > "$work/controller.yaml" || status=1
 helm template argo-rollouts "$controller" --namespace argo-rollouts -f "$controller/values.yaml" -f "$controller/values-ha.yaml" -f "$controller/ci/aws-params.yaml" --include-crds > "$work/controller-ha.yaml" || status=1
-helm template delivery-network-policies "$netpol" --namespace argo-rollouts -f "$netpol/values.yaml" -f "$netpol/ci/aws-params.yaml" > "$work/policies.yaml" || status=1
+helm template delivery-network-policies "$netpol" --namespace argo-rollouts -f "$netpol/values.yaml" -f "$netpol/values-aws.yaml" -f "$netpol/ci/aws-params.yaml" > "$work/policies.yaml" || status=1
+helm template delivery-network-policies "$netpol" --namespace argo-rollouts -f "$netpol/values.yaml" -f "$netpol/values-gcp.yaml" -f "$netpol/ci/gcp-params.yaml" > "$work/policies-gcp.yaml" || status=1
 
 contract restricted "argo-rollouts" "$work/controller.yaml"
 contract restricted "argo-rollouts + values-ha.yaml" "$work/controller-ha.yaml"
@@ -80,9 +81,12 @@ contract argo-rollouts "argo-rollouts + values-ha.yaml" "$work/controller-ha.yam
 contract priority "argo-rollouts" "$work/controller.yaml" platform-addons-critical
 contract priority "argo-rollouts + values-ha.yaml" "$work/controller-ha.yaml" platform-addons-critical
 contract project-fit "argo-rollouts" "$work/controller.yaml" "$project" argo-rollouts
-contract project-fit "argo-rollouts-network-policies" "$work/policies.yaml" "$project" argo-rollouts
-contract network-policies "argo-rollouts-network-policies" "$work/policies.yaml"
-contract hooks "argo-rollouts-network-policies" "$work/policies.yaml"
+contract network-policies "argo-rollouts-network-policies [aws]" "$work/policies.yaml" aws
+contract network-policies "argo-rollouts-network-policies [gcp]" "$work/policies-gcp.yaml" gcp
+for render in policies policies-gcp; do
+  contract project-fit "argo-rollouts-network-policies ($render)" "$work/$render.yaml" "$project" argo-rollouts
+  contract hooks "argo-rollouts-network-policies ($render)" "$work/$render.yaml"
+done
 echo "    ran $contracts contract check(s)"
 
 echo "==> the render that scripts/test-scripts.sh uses"

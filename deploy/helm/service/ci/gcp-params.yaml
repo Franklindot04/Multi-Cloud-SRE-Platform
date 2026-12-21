@@ -1,0 +1,5 @@
+---
+# Fixture value standing in for the Helm parameter that Argo CD supplies from the cluster secret, on a GKE cluster. Use it together
+# with ../values/cloud-gcp.yaml, which switches the Service range off: the range is passed, and must not appear in a policy.
+networkPolicy:
+  serviceCidr: 203.0.113.0/24

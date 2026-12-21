@@ -71,9 +71,9 @@ A cluster is a Secret in the `argocd` namespace. Its **labels** choose which add
 | `region` | load balancer controller, external-dns, Route 53 issuer region |
 | `account-id` | recorded for reference and verified by the bootstrap script |
 | `vpc-id` | load balancer controller VPC |
-| `vpc-cidr` | address range of the VPC, for the network policies of the `observability` namespace (the kubelets and the API server endpoints Prometheus scrapes) |
-| `service-cidr` | address range of the cluster's Services, for the network policies of all three namespaces (the VPC CNI matches egress against Service addresses) |
-| `control-plane-cidr` | private address range of the GKE control plane, which is outside the VPC (Terraform output `master_ipv4_cidr`), for the network policy rules to the API server (GCP; no chart reads it yet) |
+| `vpc-cidr` | address range of the VPC, for the network policies of `observability` (the kubelets and the API server endpoints Prometheus scrapes, on EKS) and `kyverno` (the source of the webhook calls on EKS; what the internet rule leaves out on both clouds) |
+| `service-cidr` | address range of the cluster's Services, for the network policies of every namespace on EKS (the VPC CNI matches egress against Service addresses); on GKE it is passed and in no rule |
+| `control-plane-cidr` | private address range of the GKE control plane, which is outside the VPC (Terraform output `master_ipv4_cidr`), for the network policy rules to the API server in `data`, `observability`, `kyverno` and `argo-rollouts` (GCP only; the ApplicationSets pass an empty value on EKS, where the charts do not use it) |
 | `lbc-role-arn`, `external-dns-role-arn`, `cert-manager-role-arn`, `external-secrets-role-arn` | IRSA role annotations on the service accounts (AWS) |
 | `secrets-prefix` | Parameter Store path of the secrets, `/<prefix>/<environment>` (Terraform output `secrets_parameter_prefix`), recorded on the ClusterSecretStore |
 | `external-dns-sa-email`, `cert-manager-sa-email` | Workload Identity annotations (GCP); left empty by the bootstrap script |
@@ -100,7 +100,7 @@ The ApplicationSets carry `argocd.argoproj.io/sync-wave` annotations, so the roo
 | 6 | `data-secrets`, `data-cnpg-operator`, `data-rabbitmq-operator` |
 | 7 | `data-postgres`, `data-valkey`, `data-rabbitmq` |
 | 8 | `data-rabbitmq-credentials` (copies the broker credentials into `shop`) |
-| 9 | `data-network-policies` (default deny and the allow rules for the `data` namespace; EKS clusters only) |
+| 9 | `data-network-policies` (default deny and the allow rules for the `data` namespace; the value file of the cloud picks their shape) |
 | 10 | `observability-secrets` (only on clusters labelled `platform.example/observability=true`) |
 | 11 | `observability-stack` (Prometheus Operator, Prometheus, Grafana), `observability-tempo` (the trace backend, before the collector exports to it) |
 | 12 | `observability-collector` |
@@ -108,9 +108,9 @@ The ApplicationSets carry `argocd.argoproj.io/sync-wave` annotations, so the roo
 | 14 | `observability-dashboards` (Grafana dashboards as ConfigMaps) |
 | 15 | `observability-loki` |
 | 16 | `observability-alloy` (the log collector) |
-| 17 | `observability-network-policies` (default deny and the allow rules for the `observability` namespace; EKS clusters only) |
+| 17 | `observability-network-policies` (default deny and the allow rules for the `observability` namespace, in the shape of the cloud) |
 | 18 | `policy-kyverno` (the Kyverno policy engine, no policies yet; only on clusters labelled `platform.example/policy=true`), `delivery-argo-rollouts` (the Argo Rollouts controller; the Rollouts themselves come from the gateway chart; only on clusters labelled `platform.example/progressive-delivery=true`), `observability-remediation` (the read-only remediation service and its Alertmanager route; only on clusters labelled `platform.example/remediation=true`) |
-| 19 | `policy-network-policies` (default deny and the allow rules for the `kyverno` namespace; EKS clusters only), `delivery-network-policies` (the same for the `argo-rollouts` namespace; EKS clusters only) |
+| 19 | `policy-network-policies` (default deny and the allow rules for the `kyverno` namespace, in the shape of the cloud), `delivery-network-policies` (the same for the `argo-rollouts` namespace) |
 | 20 | `policy-policies` (the Kyverno admission policies for `shop`, in Audit; only on clusters labelled `platform.example/policy=true`), `apps-notifier`, `apps-payments` (only on clusters labelled `platform.example/apps=true`) |
 | 21 | `apps-orders` |
 | 22 | `apps-gateway` |
