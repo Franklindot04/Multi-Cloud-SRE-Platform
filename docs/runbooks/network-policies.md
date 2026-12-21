@@ -1,6 +1,6 @@
 # Network policies: apply, check, debug and roll back
 
-For someone applying the policies for the first time, and for someone debugging a blocked connection. What the policies are and why is in [ADR-0024](../adr/0024-network-policies.md). The policies of the `shop` namespace are in the [service chart](../../deploy/helm/README.md#network-policies), those of `data` in [`platform/data/network-policies`](../../platform/data/network-policies) and those of `observability` in [`platform/observability/network-policies`](../../platform/observability/network-policies).
+For someone applying the policies for the first time, and for someone debugging a blocked connection. What the policies are and why is in [ADR-0024](../adr/0024-network-policies.md). This page describes EKS; what is different on GKE is in [its own section](#on-gke-dataplane-v2). The policies of the `shop` namespace are in the [service chart](../../deploy/helm/README.md#network-policies), those of `data` in [`platform/data/network-policies`](../../platform/data/network-policies), those of `observability` in [`platform/observability/network-policies`](../../platform/observability/network-policies), those of `kyverno` in [`platform/security/network-policies`](../../platform/security/network-policies) and those of `argo-rollouts` in [`platform/delivery/argo-rollouts-network-policies`](../../platform/delivery/argo-rollouts-network-policies).
 
 **What has and has not run on a cluster.** On 2026-11-02 the first version of the policies ran on a real EKS cluster (Kubernetes 1.37, the VPC CNI add-on with `enableNetworkPolicy`), which was torn down afterwards. That version could not reach the API server and could not use a Service from a pod selector, because the policy agent matches egress against the Service address (see [ADR-0024](../adr/0024-network-policies.md#what-has-been-exercised)). With a rule for the Service range added by hand in each namespace the platform was healthy: all four services ready, 34 of 34 Prometheus targets up, a traced order across the four services, and DNS resolved in shop, data and observability. The ingress policies held with that rule: orders reached PostgreSQL and the gateway did not.
 
@@ -175,6 +175,73 @@ kubectl --context <EKS_CONTEXT> -n argocd get applications
 
 Every Application must be `Synced` and `Healthy`, including the policy Applications. A policy or service Application that is `Degraded` with a `serviceCidr`, `networkPolicy.serviceCidr` or `vpcCidr` message is a missing annotation (step 2 of the apply).
 
+## On GKE Dataplane V2
+
+The same namespaces have policies on GKE, with the same names, except `external-secrets`, whose operator is refused there. The rules look different, because Dataplane V2 matches the pod behind a Service and an `ipBlock` never matches a pod or a Service. The reasons, the sources and what is only inferred are in [ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md). **None of this has run on a GKE cluster yet.**
+
+Use the `probe` function above with the GKE context. Go in this order and stop at the first check that fails: a later one cannot be trusted while an earlier one is wrong.
+
+1. **Enforcement.** Dataplane V2 always enforces NetworkPolicy, so there is nothing to switch on. Check that it runs and that the policies arrived:
+
+   ```bash
+   kubectl --context <GKE_CONTEXT> -n kube-system get daemonset anetd
+   kubectl --context <GKE_CONTEXT> get networkpolicy -A
+   ```
+
+   If an Application fails with `controlPlaneCidr must be set`, the cluster Secret has no annotation `platform.example/control-plane-cidr`: run the bootstrap again.
+
+2. **DNS.** First see which pods answer. With NodeLocal DNSCache, on by default in current versions, there is one `node-local-dns` pod for each node:
+
+   ```bash
+   kubectl --context <GKE_CONTEXT> -n kube-system get pods -l 'k8s-app in (kube-dns, node-local-dns)' --show-labels
+   probe shop app.kubernetes.io/name=orders nslookup kubernetes.default.svc.cluster.local
+   ```
+
+   Repeat it for `data` and `observability` with the commands of [DNS first](#1-dns-first). If a lookup times out, compare the labels with the two peers of `orders-allow-dns` (`allow-dns` in the other namespaces). Then read `/etc/resolv.conf` in the pod: a `nameserver` of `169.254.169.254` or `169.254.20.10` means Cloud DNS for GKE, which this repository does not configure and the rule does not cover.
+3. **A Service by pod selector.** The [request path](#2-the-request-path) above, unchanged. If the gateway cannot reach orders, but can reach the address of the orders pod, the policy does not see the pod behind the Service. The central assumption of ADR-0032 is then wrong: stop, and do not enable another layer.
+4. **The denied paths** of the same section, after their positive control.
+5. **Probes and metrics.** Every pod in `shop` is ready, which also shows that the kubelet's probes get through.
+6. **The API server.** First its address. It must be inside the range in the annotation `platform.example/control-plane-cidr`, and the port must be 443. Do not copy the output into the repository:
+
+   ```bash
+   kubectl --context <GKE_CONTEXT> get endpointslices -l kubernetes.io/service-name=kubernetes
+   ```
+
+   Then the path itself, from a pod that is allowed (`allow-kube-api-prometheus`) and from one that is not. The first must print `OPEN` and the second `closed`:
+
+   ```bash
+   probe observability app.kubernetes.io/name=prometheus sh -c 'nc -w 3 kubernetes.default.svc 443 </dev/null && echo OPEN || echo closed'
+   probe observability app.kubernetes.io/name=loki sh -c 'nc -w 3 kubernetes.default.svc 443 </dev/null && echo OPEN || echo closed'
+   ```
+
+7. **The webhooks** (`admission-allow-webhook-from-api-server` and `cleanup-allow-webhook-from-api-server` in `kyverno`). The rules name the agents the control plane reaches pods through, so they have to exist:
+
+   ```bash
+   kubectl --context <GKE_CONTEXT> -n kube-system get pods -l k8s-app=konnectivity-agent
+   ```
+
+   Then, with the policies of `policy-policies` applied, send a change of a Deployment, which Kyverno looks at. The dry run on the server goes through admission and changes nothing:
+
+   ```bash
+   time kubectl --context <GKE_CONTEXT> -n shop rollout restart deployment/payments --dry-run=server
+   ```
+
+   The webhooks fail open, so the request is accepted either way. It is the time it takes and the log that tell: with the path open it returns at once, and the log of the admission controller (`kubectl -n kyverno logs deploy/kyverno-admission-controller --since=2m`) has no timeouts. A pause of about ten seconds, the timeout of the webhook, means that the call was dropped. Look for the source in the network policy log. If it is an address of the control plane and not an agent, the assumption in ADR-0032 is wrong: turn the Kyverno policies off ([roll back](#roll-back)) and report it.
+8. **The Prometheus targets,** as [above](#4-prometheus-targets). The kubelet and cAdvisor targets prove `prometheus-allow-to-kubelets`, the rule without a peer. The API server target proves `allow-kube-api-prometheus`, because on GKE there is no `prometheus-allow-to-apiserver-endpoints`. The target of the Argo CD application controller proves `prometheus-allow-to-argocd`. The CoreDNS target is expected to be down for a reason that is not a policy: the DNS pods of GKE are kube-dns and do not serve the CoreDNS metrics port.
+9. **The nodes stay closed.** `admission-allow-internet-https` gives the Kyverno admission controller the internet on TCP 443 and must not give it the nodes. Take the internal address of a node from `kubectl get nodes -o wide`. The first command is the positive control and must print `OPEN`, the second must print `closed`:
+
+   ```bash
+   probe kyverno app.kubernetes.io/component=admission-controller sh -c 'nc -w 3 ghcr.io 443 </dev/null && echo OPEN || echo closed'
+   probe kyverno app.kubernetes.io/component=admission-controller sh -c 'nc -w 3 <NODE_IP> 443 </dev/null && echo OPEN || echo closed'
+   ```
+
+   Nothing listens on 443 on a node, so `closed` alone proves little. The network policy log decides: the probe must be there as denied.
+10. **The canary analysis,** if Argo Rollouts is on: an AnalysisRun of the gateway gets values from Prometheus. That is `controller-allow-prometheus-query` in `argo-rollouts` and `prometheus-allow-from-argo-rollouts` in `observability`.
+
+To see drops, turn on [network policy logging](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy-logging) for denied connections and read the `policy-action` log in Cloud Logging. The agent's own log is `kubectl -n kube-system logs -l k8s-app=cilium --tail=100`. The EKS commands in the next section do not apply. In the [rollback](#roll-back), only the first two steps exist on GKE: enforcement cannot be turned off.
+
+The offline answer is the same script. It evaluates the policies of every namespace a second time, as they render for GKE, in the `gke-dataplane-v2` mode.
+
 ## See what is being dropped
 
 - **The agent's own log on each node.** `kubectl -n kube-system logs -l k8s-app=aws-node -c aws-network-policy-agent --tail=100` (the container name is the one the add-on adds; check it with `kubectl -n kube-system get pod -l k8s-app=aws-node -o jsonpath='{.items[0].spec.containers[*].name}'`). It shows start-up and errors in programming policies.
@@ -189,7 +256,7 @@ Every Application must be `Synced` and `Healthy`, including the policy Applicati
 In order of speed. Use the first that is enough.
 
 1. **Delete the single policy that blocks.** `kubectl -n <ns> delete networkpolicy <name>` takes effect at once. Argo CD self-heal puts it back within minutes unless the Application's automation is paused, so pause it first: the Application's name is in `kubectl -n argocd get applications`, and the supported way is to turn off automated sync for it in the ApplicationSet (a change in Git). Argo CD versions that support the annotation `argocd.argoproj.io/skip-reconcile: "true"` on an Application stop reconciling it; check that your version does, and that the ApplicationSet controller does not overwrite the annotation.
-2. **Turn the policies off through Argo CD, in Git.** For the services chart set `networkPolicy.enabled: false` (in `deploy/helm/service/values.yaml`, or in one service's values file to keep the others). For the platform charts set `enabled: false` in `platform/data/network-policies/values.yaml` or `platform/observability/network-policies/values.yaml`. The chart then renders nothing and Argo CD prunes the policies. The pods are open again as soon as the policies are gone.
+2. **Turn the policies off through Argo CD, in Git.** For the services chart set `networkPolicy.enabled: false` (in `deploy/helm/service/values.yaml`, or in one service's values file to keep the others). For the platform charts set `enabled: false` in the `values.yaml` of the chart of that namespace. The chart then renders nothing and Argo CD prunes the policies. The pods are open again as soon as the policies are gone.
 3. **The add-on switch in Terraform, as the last resort.** `enable_network_policy = false` and `terraform apply` stop the enforcement for the whole cluster, in every namespace, including ones that are not ours. The policies stay in the cluster and are ignored.
 
 After a rollback, find out which path was missing and add it (see below) before turning the policies on again.
@@ -210,4 +277,4 @@ Find the port in the operator's log, add it to the policy (and a row to the matr
 2. **A new path in the data layer or observability.** For observability add a row to `flows` in the chart's values (it renders both halves); for data add a policy to the template of the component. A path to another namespace is written on both sides.
 3. **The matrix.** Add an allowed row for the new path and a denied row for the nearest path that must stay closed. A pod that an operator creates is declared under `pods` with the place its labels come from. See the [fixtures README](../../scripts/tests/fixtures/network-policies/README.md).
 4. **Run the checks.** `make network-policies-check` renders everything and fails with the flow, the direction and the side that blocks or wrongly allows it; `make deploy-check` and `make observability-check` check the charts. A label in a policy that no pod carries fails the check, so a typo cannot select nothing silently.
-5. **Never open the Service range or the VPC range on a port the workload does not need,** never open a range of `/0`, and never leave `ports` out. The contract check refuses the last two, and the matrix has denied flows for the first (a destination that must refuse a port that its sources may open to the Service range).
+5. **Never open the Service range or the VPC range on a port the workload does not need,** never open a range wider than a `/8`, and never leave `ports` or the peer out. On GKE the same goes for any range that holds a node address. A rule for both clouds goes in the template once, with the switch `np.gke` around the part that differs. The contract check refuses open ranges and missing ports or peers, and the matrix has denied flows for the first (a destination that must refuse a port that its sources may open to the Service range).

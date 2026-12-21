@@ -53,7 +53,8 @@ spec:
                 {{ if and (eq (default "memory" (index .metadata.labels "platform.example/apps-profile")) "data")
                 (eq (index .metadata.labels "platform.example/progressive-delivery") "true")
                 (eq (index .metadata.labels "platform.example/observability") "true") }}true{{ else }}false{{ end }}
-            # The address range of the cluster's Services, for the egress rules of the network policies.
+            # The address range of the cluster's Services, for the egress rules of the network policies. The chart uses it on EKS only
+            # (values/cloud-gcp.yaml turns it off for GKE).
             - name: networkPolicy.serviceCidr
               value: '{{ index .metadata.annotations "platform.example/service-cidr" }}'
               forceString: true

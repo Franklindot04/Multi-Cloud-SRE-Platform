@@ -190,7 +190,7 @@ It labels the cluster Secret `platform.example/cloud: gcp` and writes these anno
 | `platform.example/cluster-name`, `platform.example/region` | `cluster_name`, `region` |
 | `platform.example/vpc-cidr` | `vpc_cidr` |
 | `platform.example/service-cidr` | `services_cidr` |
-| `platform.example/control-plane-cidr` | `master_ipv4_cidr`: the control plane is outside the VPC, so `vpc-cidr` does not cover it. No chart reads it yet; it is for the network policy rules to the API server |
+| `platform.example/control-plane-cidr` | `master_ipv4_cidr`: the control plane is outside the VPC, so `vpc-cidr` does not cover it. The network policies use it for the rules to the API server, and their charts refuse to render without it |
 
 The opt-in flags are the same as on EKS ([Argo CD runbook](argocd.md)), except for what is AWS-only:
 
@@ -200,7 +200,7 @@ The opt-in flags are the same as on EKS ([Argo CD runbook](argocd.md)), except f
 | metrics-server | Not deployed. GKE has it built in |
 | External Secrets Operator, `--enable-external-secrets` and `scripts/seed-secrets.sh` (Parameter Store) | The flag is refused. The passwords are generated in the cluster, which is the default and needs no flag |
 | `--hosted-zone-id` (Route 53) | Refused |
-| Network policy charts for `data`, `observability`, `kyverno` and `argo-rollouts` | Not deployed yet, so those namespaces have no default deny. The script warns with the list for the flags you set, and goes on. The services in `shop` carry their own policies |
+| Network policies of the `external-secrets` namespace | Not deployed, like the operator |
 
 `--enable-external-dns` and `--enable-dns01` are not AWS-only, but the script refuses them on GKE for now: both add-ons need the project ID on the cluster Secret, and the script does not write it there.
 
@@ -209,6 +209,19 @@ Then open the UI and rotate the password as in the [Argo CD runbook](argocd.md#a
 ```bash
 kubectl --context <GKE_CONTEXT> -n argocd get applications
 ```
+
+### Check the network policies after the first apply
+
+Every layer comes with a default deny, and the rules are written for Dataplane V2 ([ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md)). They have not run on a cluster yet. Enable one layer at a time, starting with `--enable-apps`, and check it before the next one. The commands are in the [network policy runbook](network-policies.md#on-gke-dataplane-v2):
+
+| Check | Policies it proves | If it fails |
+| --- | --- | --- |
+| DNS from a pod in each namespace | `<service>-allow-dns` in `shop`, `allow-dns` in the others | Nothing else can be judged; compare the labels of the DNS pods with the two peers |
+| The gateway reaches orders | `gateway-allow-to-orders`, `orders-allow-from-gateway` | A Service is not matched by its pods, and every other rule is wrong too |
+| The API server through its Service | `allow-kube-api-*` | Compare `platform.example/control-plane-cidr` with the endpoint of the Service `kubernetes` |
+| An admission request reaches Kyverno | `admission-allow-webhook-from-api-server` | The call does not come from the `konnectivity-agent` pods. The webhooks fail open, so nothing else shows it |
+| The kubelet targets of Prometheus are up | `prometheus-allow-to-kubelets` | The rule without a peer does not reach the nodes |
+| The admission controller reaches the internet and no node | `admission-allow-internet-https` | See the ranges in the policy; no node may have a public address |
 
 ## Destroy
 

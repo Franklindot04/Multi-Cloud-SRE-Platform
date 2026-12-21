@@ -1101,7 +1101,7 @@ check "the policy flag sets the label to true" grep -q '"platform.example/policy
 check "the policy label is written once" test "$(grep -c 'platform.example/policy' "$work/bout")" = 1
 check "the output says what the flag deploys and what it asks for" grep -q 'policy engine enabled: Kyverno (admission, background, cleanup and reports controllers, no policies) in the kyverno namespace, requests 225m CPU and 320Mi of memory' "$work/bout"
 check "and that the webhooks fail open and skip the system namespaces" grep -q 'its webhooks fail open and skip kube-system, kube-node-lease, argocd and kyverno' "$work/bout"
-check "and that the network policies need the ranges from the cluster Secret" grep -q 'the network policies need the VPC and Service ranges from the cluster Secret' "$work/bout"
+check "and that the network policies need the ranges from the cluster Secret" grep -q 'the network policies need the address ranges from the cluster Secret' "$work/bout"
 check "the observability and data labels stay false" test "$(grep -c -e '"platform.example/observability": "false"' -e '"platform.example/data": "false"' "$work/bout")" = 2
 check "the dry run with the policy flag called no tool" test ! -e "$stubs/calls.log"
 
@@ -1156,7 +1156,7 @@ run_bootstrap --enable-progressive-delivery
 check "the flag exits 0 on its own" test "$rc" -eq 0
 check "it sets the label to true, once" test "$(grep -c '"platform.example/progressive-delivery": "true"' "$work/bout")" = 1
 check "the output says what the flag deploys and what it asks for" grep -q 'progressive delivery enabled: the Argo Rollouts controller (one replica, requests 50m CPU and 64Mi of memory, no dashboard, no notifications) in the argo-rollouts namespace' "$work/bout"
-check "and that the controller deploys no Rollout itself, that the gateway becomes one in the data profile and that the network policies need the Service range" grep -q 'the controller deploys no Rollout itself (with --enable-apps and --apps-profile data the gateway becomes a canary Rollout, with its analysis when observability is enabled too); the network policies need the Service range from the cluster Secret' "$work/bout"
+check "and that the controller deploys no Rollout itself, that the gateway becomes one in the data profile and that the network policies need the address ranges" grep -q 'the controller deploys no Rollout itself (with --enable-apps and --apps-profile data the gateway becomes a canary Rollout, with its analysis when observability is enabled too); the network policies need the address ranges from the cluster Secret' "$work/bout"
 check "the other layers stay off" test "$(grep -c -e '"platform.example/policy": "false"' -e '"platform.example/external-secrets": "false"' -e '"platform.example/data": "false"' "$work/bout")" = 3
 check "the dry run with the flag called no tool" test ! -e "$stubs/calls.log"
 run_bootstrap --enable-progressive-delivery --enable-policy --enable-external-secrets --enable-data --enable-observability
@@ -1993,6 +1993,13 @@ def internet_policy(docs, **change):
     docs.append(policy)
 
 
+def halves(docs, reason):
+    internet_policy(docs, reason=reason)
+    docs[-1]["spec"]["egress"][0]["to"] = [{"ipBlock": {"cidr": "0.0.0.0/1"}}, {"ipBlock": {"cidr": "128.0.0.0/1"}}]
+
+
+case("halves", lambda d: halves(d, ""))
+case("halves-reason", lambda d: halves(d, "image signature checks"))
 case("internet-ok", lambda d: internet_policy(d))
 case("internet-noreason", lambda d: internet_policy(d, reason=""))
 case("internet-ports", lambda d: internet_policy(d, ports=[{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 80}]))
@@ -2020,6 +2027,9 @@ NPPY
   np_fails order network-policies "must have a lower sync wave than NetworkPolicy/default-deny" "an allow applied with or after the deny is named"
   np_fails world network-policies "allows the whole range 0.0.0.0/0" "an allow to every address is refused"
   np_fails wide network-policies "allows the whole range 10.0.0.0/0" "an allow to a /0 range is refused"
+  np_fails halves network-policies "allows the whole range 0.0.0.0/1" "the two halves of the address space are refused like the whole"
+  contract "$np/halves-reason.yaml" network-policies t
+  check "and accepted with the reason of an internet egress on TCP 443" test "$rc" -eq 0
   np_fails internet-noreason network-policies "allows the whole range 0.0.0.0/0" "an internet egress without its reason is refused"
   np_fails internet-ports network-policies "allows the whole range 0.0.0.0/0" "an internet egress on more than TCP 443 is refused"
   np_fails internet-ingress network-policies "allows the whole range 0.0.0.0/0" "an ingress from every address is refused even with the reason"
@@ -2197,6 +2207,87 @@ open_egress = model([only_web, {"podSelector": {"matchLabels": {"app": "cache"}}
 case_via("an open egress to the Service range does not open a destination that refuses the source", False, open_egress, pod("a", "cache", "10.0.0.3", app="cache"), db, "service")
 case_via("an address that is not a pod is refused by the ingress of the destination", False, model([only_web]), lb, db, "service")
 case_via("an ipBlock for the Service range also reaches a destination that is not a pod", True, model([egress_to([svc_peer])]), web, addr("api", "203.0.113.1"), "pod")
+
+# GKE Dataplane V2: the policy sees the pod behind a Service, and an ipBlock never matches a pod or a Service
+GKE = flows.GKE_DATAPLANE_V2
+
+
+def gke(name, expected, policies, src, dst, via="service", port=80, node_blocks=False):
+    m = model(policies)
+    m.dataplane = GKE
+    m.cluster_ips[dst.key] = flows.ipaddress.ip_address("203.0.113.9")
+    allowed, _ = m.evaluate(src, dst, port, "TCP", via, node_blocks)
+    results.append(("ok" if allowed == expected else "bad") + " gke-dataplane-v2: " + name)
+
+
+control_plane = addr("control-plane", "198.51.100.18")
+api_service = E("api", None, {}, "203.0.113.1", False, "", "service")
+node = E("node", None, {}, "192.0.2.20", False, "", "node")
+block = lambda cidr, *excepted: {"ipBlock": {"cidr": cidr, **({"except": list(excepted)} if excepted else {})}}
+gke("an egress rule that names the pods lets a connection through their Service", True, [egress_to([db_peer])], web, db)
+gke("and a connection to the pod address", True, [egress_to([db_peer])], web, db, "pod")
+gke("a rule for the Service range alone does not let a connection through the Service", False, [egress_to([svc_peer])], web, db)
+gke("a rule for the range the pods are in does not reach a pod", False, [egress_to([block("10.0.0.0/8")])], web, db, "pod")
+gke("not even a rule for every address reaches a pod", False, [egress_to([block("0.0.0.0/0")])], web, db)
+gke("and a rule for every address does not let a pod in", False, [db_in(block("0.0.0.0/0"))], other, db, "pod")
+gke("the pod selector still has to name the right pod", False, [egress_to([{"podSelector": {"matchLabels": {"app": "x"}}}])], web, db)
+gke("the ingress of the destination is matched against the source pod (allowed)", True, [egress_to([db_peer]), only_web], web, db)
+gke("the ingress of the destination is matched against the source pod (refused)", False, [only_web], other, db)
+gke("an ipBlock does not match a Service address that is not a pod", False, [egress_to([svc_peer])], web, api_service, "pod")
+gke("an ipBlock for the control plane range reaches the control plane", True, [egress_to([block("198.51.100.16/28")], 443)], web, control_plane, "pod", 443)
+gke("on the listed port only", False, [egress_to([block("198.51.100.16/28")], 443)], web, control_plane, "pod", 80)
+gke("and the exceptions of an ipBlock hold for it", False, [egress_to([block("0.0.0.0/0", "198.51.100.16/28")], 443)], web, control_plane, "pod", 443)
+gke("an ipBlock lets a load balancer or a health check in", True, [db_in(block("192.0.2.48/28"))], lb, db, "pod")
+gke("an ipBlock is not counted on to reach a node", False, [egress_to([block("192.0.2.0/24")], 10250)], web, node, "pod", 10250)
+gke("a pod selector does not name a node", False, [egress_to([{"namespaceSelector": {}}], 10250)], web, node, "pod", 10250)
+no_peer = {"podSelector": {"matchLabels": {"app": "web"}}, "policyTypes": ["Egress"], "egress": [{"ports": [{"protocol": "TCP", "port": 10250}]}]}
+gke("a rule with a port and no peer reaches a node", True, [no_peer], web, node, "pod", 10250)
+gke("on that port only", False, [no_peer], web, node, "pod", 22)
+gke("in the unfavourable reading an ipBlock that holds the node reaches it", True, [egress_to([block("192.0.2.0/24")], 10250)], web, node, "pod", 10250, True)
+gke("and an exception does not take the node out", True, [egress_to([block("0.0.0.0/0", "192.0.2.0/24")], 443)], web, node, "pod", 443, True)
+gke("while a range without the node does not reach it", False, [egress_to([block("198.51.100.0/24")], 443)], web, node, "pod", 443, True)
+
+
+# the matrix for a dataplane
+def refused(what, matrix, dataplane):
+    try:
+        flows.matrix_for(matrix, dataplane)
+        results.append("bad " + what)
+    except flows.ModelError:
+        results.append("ok " + what)
+
+
+small = {
+    "vpcCidr": "192.0.2.0/24",
+    "serviceCidr": "203.0.113.0/24",
+    "enforced": ["a", "b"],
+    "endpoints": {"api": {"ip": "203.0.113.1", "kind": "service"}, "node": {"ip": "192.0.2.20", "kind": "node"}},
+    "pods": [{"name": "a/web", "labels": {"app": "web"}}, {"name": "b/other", "labels": {"app": "other"}}, {"name": "c/x", "labels": {"app": "x"}}],
+    "dataplanes": {GKE: {"enforced": ["a"], "endpoints": {"api": {"ip": "198.51.100.18"}}, "pods": [{"name": "c/cache", "labels": {"app": "cache"}}], "names": {"cache": "c/cache"}}},
+    "flows": [
+        {"from": "a/web", "to": "api", "port": 443, "expect": "allow"},
+        {"from": "b/other", "to": "c/x", "port": 80, "expect": "deny"},
+        {"from": "a/web", "to": "cache", "port": 53, "expect": "allow", "via": "service", "dataplanes": [GKE]},
+        {"from": "a/web", "to": "node", "port": 443, "expect": "deny"},
+    ],
+}
+expanded = lambda dataplane: [f[:2] for f in flows.expand_flows(flows.matrix_for(small, dataplane), "data")]
+truth = lambda name, value: results.append(("ok" if value else "bad") + " " + name)
+truth("a row for one dataplane is left out of the other, and nothing else changes for aws-vpc-cni", expanded(flows.AWS_VPC_CNI) == [("a/web", "api"), ("b/other", "c/x"), ("a/web", "node")])
+truth("on GKE a flow between namespaces without policies for it is left out", expanded(GKE) == [("a/web", "api"), ("a/web", "cache"), ("a/web", "node")])
+truth("the pods and addresses of a dataplane are added for it only", "c/cache" not in flows.build_model([], flows.matrix_for(small, flows.AWS_VPC_CNI))[0].endpoints and str(flows.build_model([], flows.matrix_for(small, GKE), GKE)[0].endpoints["api"].ip) == "198.51.100.18")
+refused("an unknown dataplane is refused", small, "calico")
+refused("a flow for an unknown dataplane is refused", {**small, "flows": [{"dataplanes": ["gke"]}]}, GKE)
+
+
+def small_policies(cidr, *excepted):
+    peers = [block(cidr, *excepted), {"namespaceSelector": {"matchLabels": {flows.METADATA_NAME: "c"}}}]
+    ports = [{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 53}]
+    return [{"kind": "NetworkPolicy", "metadata": {"name": "p", "namespace": "a"}, "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"], "egress": [{"to": peers, "ports": ports}]}}]
+
+
+truth("the control plane range satisfies the small matrix on GKE", not flows.run(small, small_policies("198.51.100.16/28"), "data", GKE)[0])
+truth("a denied flow to a node fails when an ipBlock may reach it, exception or not", "flow a/web -> node:443/TCP should be denied but is allowed" in "\n".join(flows.run(small, small_policies("0.0.0.0/0", "192.0.2.0/24"), "data", GKE)[0]))
 
 # unsupported input stops the check
 try:
@@ -2451,6 +2542,255 @@ NPMUTPY
     esac
   done < "$npm/results.out"
 
+  # The services and the platform namespaces as they render for GKE, against the same matrix in the gke-dataplane-v2 mode.
+  for svc in gateway orders payments notifier; do
+    helm template "$svc" deploy/helm/service --namespace shop -f deploy/helm/values/images.yaml -f "deploy/helm/values/$svc.yaml" -f "deploy/helm/values/$svc-data.yaml" -f deploy/helm/values/cloud-gcp.yaml -f deploy/helm/service/ci/gcp-params.yaml > "$npm/gke-$svc.yaml" 2> /dev/null || true
+  done
+  for entry in data:data observability:observability security:kyverno delivery:argo-rollouts; do
+    chart="platform/${entry%%:*}/network-policies"
+    [ "${entry%%:*}" != delivery ] || chart=platform/delivery/argo-rollouts-network-policies
+    ns="${entry#*:}"
+    helm template check "$chart" --namespace "$ns" -f "$chart/values-gcp.yaml" -f "$chart/ci/gcp-params.yaml" > "$npm/gke-$ns.yaml" 2> /dev/null || true
+    helm template check "$chart" --namespace "$ns" -f "$chart/ci/aws-params.yaml" > "$npm/aws-default.yaml" 2> /dev/null || true
+    helm template check "$chart" --namespace "$ns" -f "$chart/values-aws.yaml" -f "$chart/ci/aws-params.yaml" > "$npm/aws-file.yaml" 2> /dev/null || true
+    check "$chart: the aws value file is the default" test -s "$npm/aws-file.yaml" -a "$(cksum < "$npm/aws-default.yaml")" = "$(cksum < "$npm/aws-file.yaml")"
+    helm template check "$chart" -f "$chart/values-gcp.yaml" --set vpcCidr=192.0.2.0/24 --set serviceCidr=203.0.113.0/24 > "$npm/nocp.out" 2>&1 || true
+    check "$chart: with cloud gcp it needs the control plane range and says so" grep -q 'controlPlaneCidr must be set with cloud: gcp' "$npm/nocp.out"
+    helm template check "$chart" -f "$chart/ci/gcp-params.yaml" --set cloud=other > "$npm/cloud.out" 2>&1 || true
+    check "$chart: another cloud is refused" grep -q 'cloud must be aws or gcp, got "other"' "$npm/cloud.out"
+  done
+  "$contract_py" - "$npm" << 'NPGKEPY' > "$npm/gke-results.out" 2>&1 || true
+import copy
+import importlib.util
+import sys
+
+import yaml
+
+d = sys.argv[1]
+spec = importlib.util.spec_from_file_location("flows", "scripts/network-policy-flows.py")
+flows = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(flows)
+matrix = yaml.safe_load(open("scripts/tests/fixtures/network-policies/flows.yaml", encoding="utf-8"))
+SERVICES = ("gateway", "orders", "payments", "notifier")
+PLATFORM = ("data", "observability", "kyverno", "argo-rollouts")
+platform = [(n, "%s/gke-%s.yaml" % (d, n)) for n in PLATFORM]
+gcp = flows.load_manifests([("shop", "%s/gke-%s.yaml" % (d, s)) for s in SERVICES] + platform)
+aws = flows.load_manifests([("shop", "%s/shop-%s.yaml" % (d, s)) for s in SERVICES] + platform)
+eks_platform = flows.load_manifests([("shop", "%s/gke-%s.yaml" % (d, s)) for s in SERVICES] + [(n, "%s/%s.yaml" % (d, n)) for n in PLATFORM])
+CONTROL_PLANE = {"ipBlock": {"cidr": "198.51.100.16/28"}}
+SERVICE_RANGE = {"ipBlock": {"cidr": matrix["serviceCidr"]}}
+
+
+def policy(docs, name, namespace=None):
+    return next(x for x in docs if x["kind"] == "NetworkPolicy" and x["metadata"]["name"] == name and namespace in (None, x["metadata"]["namespace"]))
+
+
+def expect(label, base, change, *fragments):
+    docs = copy.deepcopy(base)
+    change(docs)
+    text = "\n".join(flows.run(matrix, docs, "data", flows.GKE_DATAPLANE_V2)[0])
+    good = all(f in text for f in fragments) if fragments else not text
+    print(("ok " if good else "bad ") + label + ("" if good else " (got: %s)" % (text.replace("\n", " | ")[:600] or "no problem")))
+
+
+def peers(name, new):
+    def change(docs):
+        for rule in policy(docs, name)["spec"]["egress"]:
+            rule["to"] = copy.deepcopy(new)
+    return change
+
+
+def service_range_only(docs):
+    for doc in docs:
+        for rule in (doc.get("spec") or {}).get("egress") or [] if doc["kind"] == "NetworkPolicy" else []:
+            rule["to"] = [copy.deepcopy(SERVICE_RANGE)]
+
+
+def kube_dns_only(docs):
+    rule = policy(docs, "orders-allow-dns")["spec"]["egress"][0]
+    rule["to"] = [p for p in rule["to"] if p["podSelector"]["matchLabels"] != {"k8s-app": "node-local-dns"}]
+
+
+def add_egress(name, rule):
+    return lambda docs: policy(docs, name)["spec"]["egress"].append(rule)
+
+
+tcp = lambda port: [{"protocol": "TCP", "port": port}]
+print(("ok " if len([x for x in gcp if x["kind"] == "NetworkPolicy"]) >= 20 else "bad ") + "the services render their policies for GKE")
+expect("the policies of every namespace satisfy every flow of the matrix on GKE", gcp, lambda docs: None)
+expect("the Service range alone does not allow a flow on GKE", gcp, peers("orders-allow-to-payments", [SERVICE_RANGE]), "flow orders -> payments:8082/TCP through the Service should be allowed but is blocked", "egress of shop/orders blocked")
+expect("nor does it allow DNS on GKE", gcp, peers("orders-allow-dns", [SERVICE_RANGE]), "flow orders -> coredns:53/UDP through the Service should be allowed but is blocked")
+expect("with the Service range in place of every pod peer nothing of the request path works", gcp, service_range_only, "flow gateway -> orders:8081/TCP", "flow payments -> postgres:5432/TCP", "flow notifier -> rabbitmq:5672/TCP", "flow gateway -> collector:4317/TCP")
+expect("a rule for every address does not stand in for the pods either", gcp, peers("orders-allow-to-payments", [{"ipBlock": {"cidr": "0.0.0.0/0"}}]), "flow orders -> payments:8082/TCP through the Service should be allowed but is blocked")
+problems = flows.run(matrix, copy.deepcopy(aws), "data", flows.GKE_DATAPLANE_V2)[0]
+print(("ok " if problems and all("-> node-local-dns:53/" in p for p in problems) else "bad ") + "the policies rendered for the VPC CNI miss the DNS cache on GKE and nothing else: their pod peers match there, their Service range does not")
+expect("a DNS rule that names kube-dns only does not reach the DNS cache of the node", gcp, kube_dns_only, "flow orders -> node-local-dns:53/UDP through the Service should be allowed but is blocked")
+expect("removing the ingress rule of the destination breaks the flow on GKE too", gcp, lambda docs: docs.remove(policy(docs, "payments-allow-from-orders")), "flow orders -> payments:8082/TCP through the Service should be allowed but is blocked", "ingress of shop/payments")
+expect("a rule for the control plane range opens the API server to a service", gcp, add_egress("orders-allow-dns", {"to": [{"ipBlock": {"cidr": "198.51.100.16/28"}}], "ports": tcp(443)}), "flow orders -> api-server:443/TCP should be denied but is allowed")
+expect("a rule that may reach the nodes is found", gcp, add_egress("orders-allow-dns", {"to": [{"ipBlock": {"cidr": matrix["vpcCidr"]}}], "ports": tcp(10250)}), "flow orders -> kubelet:10250/TCP should be denied but is allowed")
+expect("an ingress rule for the agents of the control plane is found", gcp, lambda docs: policy(docs, "orders-allow-prometheus-scrape")["spec"]["ingress"][0]["from"].append({"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}), "flow konnectivity-agent -> orders:8081/TCP should be denied but is allowed")
+
+# --- the platform namespaces ---
+
+with_eso = [sum(any(n.startswith("eso-") for n in f[:2]) for f in flows.expand_flows(flows.matrix_for(matrix, dp), "data")) for dp in flows.DATAPLANES]
+print(("ok " if with_eso[0] > 0 and with_eso[1] == 0 else "bad ") + "flows with the External Secrets pods are evaluated for EKS only: a GKE cluster does not have them")
+
+
+def internet_rule(*blocks):
+    def change(docs):
+        policy(docs, "admission-allow-internet-https", "kyverno")["spec"]["egress"][0]["to"] = [{"ipBlock": b} for b in blocks]
+    return change
+
+
+def without_node_local(namespace):
+    def change(docs):
+        rule = policy(docs, "allow-dns", namespace)["spec"]["egress"][0]
+        rule["to"] = [p for p in rule["to"] if p["podSelector"]["matchLabels"] != {"k8s-app": "node-local-dns"}]
+    return change
+
+
+def webhook_from(peer):
+    def change(docs):
+        policy(docs, "admission-allow-webhook-from-api-server", "kyverno")["spec"]["ingress"][0]["from"] = [peer]
+    return change
+
+
+def peerless(name, namespace, port):
+    return lambda docs: policy(docs, name, namespace)["spec"]["egress"].append({"ports": tcp(port)})
+
+
+def kubelet_rule_to(*new):
+    return lambda docs: policy(docs, "prometheus-allow-to-kubelets")["spec"]["egress"][0].update(to=list(new))
+
+
+NODES = {"ipBlock": {"cidr": matrix["vpcCidr"]}}
+NOT_THE_VPC = [matrix["vpcCidr"], "198.51.100.16/28"]
+expect("an internet rule of every address opens the nodes, although its exceptions list the VPC range", gcp, internet_rule({"cidr": "0.0.0.0/0", "except": NOT_THE_VPC}), "flow kyverno-admission -> kubelet:443/TCP should be denied but is allowed", "flow kyverno-admission -> private-node:443/TCP should be denied but is allowed")
+expect("so do the two halves of the address space", gcp, internet_rule({"cidr": "0.0.0.0/1"}, {"cidr": "128.0.0.0/1", "except": NOT_THE_VPC}), "flow kyverno-admission -> kubelet:443/TCP should be denied but is allowed", "flow kyverno-admission -> private-node:443/TCP should be denied but is allowed")
+expect("and one private range next to the computed ones", gcp, lambda docs: policy(docs, "admission-allow-internet-https")["spec"]["egress"][0]["to"].append({"ipBlock": {"cidr": "10.0.0.0/8"}}), "flow kyverno-admission -> private-node:443/TCP should be denied but is allowed")
+expect("without the internet rule the signature checks reach no registry", gcp, lambda docs: docs.remove(policy(docs, "admission-allow-internet-https")), "flow kyverno-admission -> internet:443/TCP should be allowed but is blocked")
+expect("a kubelet rule with the node range is not counted on", gcp, kubelet_rule_to(NODES), "flow prometheus -> kubelet:10250/TCP should be allowed but is blocked")
+expect("a node range on another pod is found", gcp, lambda docs: policy(docs, "allow-kube-api-grafana")["spec"]["egress"][0]["to"].append(NODES), "flow grafana -> kubelet:443/TCP should be denied but is allowed")
+expect("a webhook rule for the control plane range blocks the webhook and opens it to the wrong source", gcp, webhook_from(CONTROL_PLANE), "flow konnectivity-agent -> kyverno-admission:9443/TCP should be allowed but is blocked", "flow api-server-eni -> kyverno-admission:9443/TCP should be denied but is allowed")
+expect("a webhook rule for the VPC range, as on EKS, blocks the webhook too", gcp, webhook_from(NODES), "flow konnectivity-agent -> kyverno-admission:9443/TCP should be allowed but is blocked", "flow kubelet -> kyverno-admission:9443/TCP should be denied but is allowed")
+expect("a webhook rule for all of kube-system is found", gcp, lambda docs: policy(docs, "background-allow-prometheus-scrape")["spec"]["ingress"].append({"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}], "ports": tcp(9443)}), "flow konnectivity-agent -> kyverno-background:9443/TCP should be denied but is allowed")
+for namespace, pod in (("data", "postgres"), ("observability", "prometheus"), ("kyverno", "kyverno-admission"), ("argo-rollouts", "rollouts-controller")):
+    expect("a DNS rule of %s without the DNS cache is found" % namespace, gcp, without_node_local(namespace), "flow %s -> node-local-dns:53/UDP through the Service should be allowed but is blocked" % pod)
+expect("a rule without a peer on another pod reaches the kubelets", gcp, peerless("allow-kube-api-grafana", "observability", 10250), "flow grafana -> kubelet:10250/TCP should be denied but is allowed")
+expect("a rule without a peer on another port of Prometheus reaches the nodes and the internet", gcp, peerless("prometheus-allow-to-kubelets", "observability", 443), "flow prometheus -> kubelet:443/TCP should be denied but is allowed")
+expect("a rule without a peer in another namespace is found", gcp, peerless("allow-kube-api-controller", "argo-rollouts", 443), "flow rollouts-controller -> internet:443/TCP should be denied but is allowed", "flow rollouts-controller -> kubelet:443/TCP should be denied but is allowed")
+expect("removing the kubelet rule stops the kubelet scrape", gcp, lambda docs: docs.remove(policy(docs, "prometheus-allow-to-kubelets")), "flow prometheus -> kubelet:10250/TCP should be allowed but is blocked")
+expect("an API rule with the Service range does not reach the API server", gcp, lambda docs: policy(docs, "allow-kube-api-remediation")["spec"]["egress"][0].update(to=[SERVICE_RANGE]), "flow remediation -> api-server:443/TCP should be allowed but is blocked")
+expect("the platform policies rendered for EKS do not work on GKE", eks_platform, lambda docs: None, "flow prometheus -> kubelet:10250/TCP should be allowed but is blocked", "flow postgres -> api-server:443/TCP should be allowed but is blocked", "flow konnectivity-agent -> kyverno-admission:9443/TCP should be allowed but is blocked", "flow kyverno-admission -> kubelet:443/TCP should be denied but is allowed")
+expect("the Argo CD scrape needs its rule on GKE too", gcp, lambda docs: docs.remove(policy(docs, "prometheus-allow-to-argocd")), "flow prometheus -> argocd-controller:8082/TCP should be allowed but is blocked")
+
+# --- the ranges of the internet rule ---
+import ipaddress
+
+blocks = [p["ipBlock"] for p in policy(gcp, "admission-allow-internet-https")["spec"]["egress"][0]["to"]]
+ranges = [ipaddress.ip_network(b["cidr"]) for b in blocks]
+cut = [ipaddress.ip_network(c) for c in NOT_THE_VPC + ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "224.0.0.0/3"]]
+exact = not any(a.overlaps(b) for a in ranges for b in cut) and sum(r.num_addresses for r in ranges) + sum(c.num_addresses for c in cut) == 2**32
+print(("ok " if exact and not any("except" in b for b in blocks) else "bad ") + "the ranges of the internet rule are every address but the private, reserved, VPC and control plane ranges, without an exception list")
+NPGKEPY
+  while IFS= read -r line; do
+    case "$line" in
+      "ok "*) ok "${line#ok }" ;;
+      "bad "*) bad "${line#bad }" ;;
+      *) bad "GKE mutation cases: $line" ;;
+    esac
+  done < "$npm/gke-results.out"
+  helm template check platform/security/network-policies -f platform/security/network-policies/values-gcp.yaml --set controlPlaneCidr=198.51.100.16/28 --set vpcCidr=192.0.2.0 > "$npm/range.out" 2>&1 || true
+  check "a VPC range that is not a range is refused, so the internet rule cannot leave out nothing" grep -q '"192.0.2.0" is not an IPv4 range' "$npm/range.out"
+
+  # The one rule without a peer that the contract accepts: the kubelet rule, as it is. Each case changes one thing in the real render.
+  "$contract_py" - "$npm/gke-observability.yaml" "$npm" << 'NPKUBEPY'
+import copy
+import sys
+
+import yaml
+
+src, out = sys.argv[1], sys.argv[2]
+base = list(yaml.safe_load_all(open(src, encoding="utf-8")))
+NAME = "prometheus-allow-to-kubelets"
+REASON = "platform.example/any-destination"
+
+
+def case(name, change):
+    docs = copy.deepcopy(base)
+    change(next(x for x in docs if x["metadata"]["name"] == NAME), docs)
+    yaml.safe_dump_all(docs, open("{}/kubelet-{}.yaml".format(out, name), "w", encoding="utf-8"), sort_keys=False)
+
+
+def rule(policy):
+    return policy["spec"]["egress"][0]
+
+
+def ingress(policy, docs):
+    policy["spec"]["policyTypes"] = ["Ingress"]
+    policy["spec"]["ingress"] = policy["spec"].pop("egress")
+
+
+case("good", lambda p, docs: None)
+case("noreason", lambda p, docs: p["metadata"]["annotations"].pop(REASON))
+case("emptyreason", lambda p, docs: p["metadata"]["annotations"].update({REASON: " "}))
+case("port", lambda p, docs: rule(p).update(ports=[{"protocol": "TCP", "port": 443}]))
+case("twoports", lambda p, docs: rule(p)["ports"].append({"protocol": "TCP", "port": 443}))
+case("range", lambda p, docs: rule(p)["ports"][0].update(endPort=10260))
+case("udp", lambda p, docs: rule(p)["ports"][0].update(protocol="UDP"))
+case("noports", lambda p, docs: rule(p).update(ports=[]))
+case("pod", lambda p, docs: p["spec"]["podSelector"].update(matchLabels={"app.kubernetes.io/name": "grafana", "app.kubernetes.io/instance": "kube-prometheus-stack"}))
+case("lesslabels", lambda p, docs: p["spec"]["podSelector"]["matchLabels"].pop("operator.prometheus.io/name"))
+case("allpods", lambda p, docs: p["spec"].update(podSelector={}))
+case("namespace", lambda p, docs: p["metadata"].update(namespace="kyverno"))
+case("ingress", ingress)
+case("second", lambda p, docs: p["spec"]["egress"].append({"ports": [{"protocol": "TCP", "port": 443}]}))
+case("elsewhere", lambda p, docs: next(x for x in docs if x["metadata"]["name"] == "allow-kube-api-grafana")["spec"]["egress"][0].pop("to"))
+NPKUBEPY
+  contract "$npm/kubelet-good.yaml" network-policies t gcp
+  check "the observability policies for GKE pass the policy contract, with the kubelet rule that has no peer" test "$rc" -eq 0
+  # kubelet_fails CASE LABEL: with gcp the case is refused for its rule without a peer.
+  kubelet_fails() {
+    contract "$npm/kubelet-$1.yaml" network-policies t gcp
+    if [ "$rc" -eq 1 ] && grep -q "rule without a \(to\|from\), which allows every address" "$work/cout"; then ok "$2"; else bad "$2 (exit $rc)"; fi
+  }
+  kubelet_fails noreason "the kubelet rule without its reason is refused"
+  kubelet_fails emptyreason "an empty reason is not a reason"
+  kubelet_fails port "a rule without a peer on another port is refused"
+  kubelet_fails twoports "so is a second port next to 10250"
+  kubelet_fails range "and a port range that starts at 10250"
+  kubelet_fails udp "and the port over UDP"
+  kubelet_fails noports "and no port at all"
+  kubelet_fails pod "a rule without a peer for Grafana is refused"
+  kubelet_fails lesslabels "so is one for any pod named prometheus"
+  kubelet_fails allpods "and one for the whole namespace"
+  kubelet_fails namespace "and one in another namespace"
+  kubelet_fails ingress "an ingress rule without a peer is refused"
+  kubelet_fails second "a second rule without a peer in the same policy is refused"
+  kubelet_fails elsewhere "a rule without a peer in another policy is refused"
+  for cloud in "" aws; do
+    # shellcheck disable=SC2086
+    contract "$npm/kubelet-good.yaml" network-policies t $cloud
+    check "the same kubelet rule is refused with ${cloud:-no} cloud" test "$rc" -eq 1 -a "$(grep -c 'prometheus-allow-to-kubelets has an egress rule without a to' "$work/cout")" = 1
+  done
+  contract "$npm/kubelet-good.yaml" network-policies t azure
+  check "another cloud is not accepted by the contract" test "$rc" -eq 2
+  for ns in data kyverno argo-rollouts; do
+    contract "$npm/gke-$ns.yaml" network-policies t gcp
+    check "the $ns policies for GKE pass the policy contract" test "$rc" -eq 0
+    contract "$npm/gke-$ns.yaml" network-policies t
+    check "and need no exemption" test "$rc" -eq 0
+  done
+  contract "$npm/gke-data.yaml" project-fit data platform/argocd/bootstrap/appproject-platform-data.yaml data
+  check "the data policies for GKE fit their AppProject" test "$rc" -eq 0
+
+  if "$contract_py" scripts/network-policy-flows.py --dataplane calico scripts/tests/fixtures/network-policies/flows.yaml "shop:$npm/gke-orders.yaml" > "$npm/dataplane.out" 2>&1; then
+    bad "an unknown --dataplane was accepted"
+  else
+    ok "an unknown --dataplane stops the check"
+  fi
+  check "and the message lists the dataplanes" grep -q 'use one of aws-vpc-cni, gke-dataplane-v2' "$npm/dataplane.out"
+
   # The charts render the Service range into every egress rule, and refuse to render without it.
   svc_render() {
     helm template orders deploy/helm/service --namespace shop -f deploy/helm/values/images.yaml -f deploy/helm/values/orders.yaml \
@@ -2487,8 +2827,8 @@ check "its network policies are wave 19, after Kyverno" grep -q 'argocd.argoproj
 check "Kyverno syncs with ServerSideApply, because its CRDs are larger than client-side apply can store" grep -q 'ServerSideApply=true' "$kv_apps/84-policy-kyverno.yaml"
 check "Kyverno is deployed from platform/security/kyverno to the kyverno namespace by platform-addons" test "$(grep -c -e 'path: platform/security/kyverno$' -e 'namespace: kyverno$' -e 'project: platform-addons$' "$kv_apps/84-policy-kyverno.yaml")" = 3
 check "the namespace is created at the restricted Pod Security level" grep -q 'pod-security.kubernetes.io/enforce: restricted' "$kv_apps/84-policy-kyverno.yaml"
-check "the network policies are only for EKS clusters" grep -q 'platform.example/cloud: aws' "$kv_apps/85-policy-network-policies.yaml"
-check "they get the VPC range and the Service range from the cluster Secret annotations" test "$(grep -c -e "value: '.*platform.example/vpc-cidr" -e "value: '.*platform.example/service-cidr" "$kv_apps/85-policy-network-policies.yaml")" = 2
+check "the network policies get the VPC, Service and control plane ranges from the cluster Secret annotations" test "$(grep -c -e "value: '.*platform.example/vpc-cidr" -e "value: '.*platform.example/service-cidr" -e "value: '.*platform.example/control-plane-cidr" "$kv_apps/85-policy-network-policies.yaml")" = 3
+check "the four service ApplicationSets read the values of their cloud, which turn the Service range off on GKE" test "$(grep -l "'../values/cloud-{{ index .metadata.labels \"platform.example/cloud\" }}.yaml'" "$kv_apps"/8[0-3]-apps-*.yaml | wc -l | tr -d ' ')" = 4
 check "the four service ApplicationSets get the Service range too" test "$(grep -l 'platform.example/service-cidr' "$kv_apps"/8[0-3]-apps-*.yaml | wc -l | tr -d ' ')" = 4
 check "the AppProject has the kyverno namespace as a destination" grep -q 'namespace: kyverno$' platform/argocd/bootstrap/appproject-platform-addons.yaml
 
@@ -3980,7 +4320,7 @@ check "its network policies are wave 19, after the controller" grep -q 'argocd.a
 check "the controller is deployed from platform/delivery/argo-rollouts to the argo-rollouts namespace by platform-addons" test "$(grep -c -e 'path: platform/delivery/argo-rollouts$' -e 'namespace: argo-rollouts$' -e 'project: platform-addons$' "$dl_apps/99-delivery-argo-rollouts.yaml")" = 3
 check "it syncs with ServerSideApply and passes no value file but the defaults" test "$(grep -c -e '- ServerSideApply=true' "$dl_apps/99-delivery-argo-rollouts.yaml")" = 1 -a "$(grep -c 'values-ha' "$dl_apps/99-delivery-argo-rollouts.yaml")" = 0
 check "the namespace is created at the restricted Pod Security level" grep -q 'pod-security.kubernetes.io/enforce: restricted' "$dl_apps/99-delivery-argo-rollouts.yaml"
-check "the network policies are only for EKS clusters and get the Service range from the cluster Secret" test "$(grep -c -e 'platform.example/cloud: aws' -e "value: '.*platform.example/service-cidr" "$dl_apps/100-delivery-network-policies.yaml")" = 2
+check "the network policies get the Service range and the control plane range from the cluster Secret" test "$(grep -c -e "value: '.*platform.example/service-cidr" -e "value: '.*platform.example/control-plane-cidr" "$dl_apps/100-delivery-network-policies.yaml")" = 2
 check "and not the VPC range: the controller has no webhook" test "$(grep -v '^ *#' "$dl_apps/100-delivery-network-policies.yaml" platform/delivery/argo-rollouts-network-policies/values.yaml platform/delivery/argo-rollouts-network-policies/templates/*.yaml | grep -c -i -e 'vpc')" = 0
 check "the AppProject has the argo-rollouts namespace as a destination and no new cluster-scoped kind for it" test "$(grep -c 'namespace: argo-rollouts$' platform/argocd/bootstrap/appproject-platform-addons.yaml)" = 1
 check "the monitors chart has the ServiceMonitor, and Prometheus may scrape the controller and be queried by it" test -f platform/observability/monitors/templates/delivery.yaml -a "$(grep -c -e 'prometheus-allow-to-argo-rollouts' -e 'prometheus-allow-from-argo-rollouts' platform/observability/network-policies/templates/other-namespaces.yaml)" = 2
@@ -4530,7 +4870,6 @@ check "the help exits 0 and calls nothing" test "$rc" -eq 0 -a ! -e "$gke_state/
 
 echo "bootstrap-argocd.sh --cloud gcp"
 
-gke_warning="no default-deny network policy on this cluster yet in"
 # with_context: the kubeconfig as the helper leaves it.
 with_context() { echo "$gke_name $gke_entry https://$gke_endpoint" >> "$gke_state/contexts"; }
 gke_bootstrap() { gke_run "$bootstrap" --cloud gcp --context "$gke_name" --yes "$@"; }
@@ -4553,7 +4892,6 @@ check "the AWS identifiers are absent" test "$(for a in account-id vpc-id lbc-ro
 check "the project ID is not in the Secret" clean_output "$gke_state/applied.json"
 check "nor on a gcloud, kubectl or helm command line of the bootstrap" test "$(cat "$gke_state/gcloud.log" "$gke_state/helm.log" "$gke_state/kubectl.log" | grep -v 'config rename-context' | grep -c "$gke_project")" = 0
 check "aws was never called" test ! -e "$gke_state/aws.log"
-check "without an opt-in layer there is no network policy warning" test "$(grep -c "$gke_warning" "$work/gboth")" = 0
 
 # The same run with no aws command at all on the PATH.
 mkdir -p "$work/gke-bin"
@@ -4633,25 +4971,11 @@ check "another cloud is refused" gke_refused "--cloud must be aws or gcp, got 'a
 gke_run "$bootstrap" --context "$gke_name" --cloud
 check "--cloud needs a value" gke_refused "--cloud needs a value"
 
-# warned_for NAMESPACES FLAGS...: one warning, listing exactly these namespaces, and the run goes on.
-warned_for() {
-  local namespaces="$1"
-  shift
-  new_gke_state
-  with_context
-  IMAGES_FILE="$rem_images/pinned.yaml" gke_bootstrap "$@"
-  [ "$rc" -eq 0 ] && gke_applied && [ "$(grep -c "$gke_warning" "$work/gboth")" = 1 ] && grep -qF "$gke_warning: $namespaces (" "$work/gerr"
-}
-check "the data layer warns about its namespace and goes on" warned_for "data" --enable-data
-check "observability warns about its namespace" warned_for "observability" --enable-observability
-check "remediation adds no namespace, because it runs in observability" warned_for "observability" --enable-observability --enable-remediation
-check "the policy engine warns about kyverno" warned_for "kyverno" --enable-policy
-check "progressive delivery warns about argo-rollouts" warned_for "argo-rollouts" --enable-progressive-delivery
-check "all of them together give one warning with every namespace" warned_for "data, observability, kyverno, argo-rollouts" --enable-data --enable-observability --enable-remediation --enable-policy --enable-progressive-delivery
 new_gke_state
 with_context
-gke_bootstrap --enable-apps
-check "the services alone give no warning: their chart carries its policies" test "$rc" -eq 0 -a "$(grep -c "$gke_warning" "$work/gboth")" = 0
+IMAGES_FILE="$rem_images/pinned.yaml" gke_bootstrap --enable-data --enable-observability --enable-remediation --enable-policy --enable-progressive-delivery --enable-apps
+check "every layer that GKE supports can be switched on together" test "$rc" -eq 0 -a -e "$gke_state/applied.json"
+check "and there is no warning about network policies: every namespace has them on both clouds" test "$(grep -c -i -e 'default-deny' -e 'default deny' -e 'warning.*network polic' "$work/gboth")" = 0
 
 new_gke_state
 gke_run "$bootstrap" --cloud gcp --context "$gke_name" --dry-run --enable-data --enable-observability --enable-policy --enable-progressive-delivery --enable-apps --apps-profile data
@@ -4660,7 +4984,6 @@ check "and calls no tool at all" test "$(find "$gke_state" -name '*.log' | wc -l
 check "it says which outputs it would read and that the project is only compared" grep -q 'project_id (only to compare, never printed)' "$work/gout"
 check "and what it would confirm" grep -q 'points at the GKE cluster from Terraform' "$work/gout"
 check "it shows the label and the three ranges" test "$(grep -c -e '"platform.example/cloud": "gcp"' -e '"platform.example/vpc-cidr": "<vpc_cidr>"' -e '"platform.example/service-cidr": "<services_cidr>"' -e '"platform.example/control-plane-cidr": "<master_ipv4_cidr>"' "$work/gout")" = 4
-check "and the network policy warning" grep -qF "$gke_warning: data, observability, kyverno, argo-rollouts (" "$work/gerr"
 check "and nothing about AWS" test "$(grep -c -e 'EKS cluster from Terraform' -e 'AWS credentials' -e 'account-id' "$work/gboth")" = 0
 sed -n '/^{$/,/^}$/p' "$work/gout" > "$work/secret-gcp.json"
 
@@ -4678,7 +5001,7 @@ jq -n --arg name "$gke_name" '{
 gke_run "$bootstrap" --context eks-context --yes --enable-data
 check "without --cloud the aws path still runs to the end" test "$rc" -eq 0
 check "and labels the cluster aws, with its own ranges and identifiers" test "$(jq -r '.metadata.labels["platform.example/cloud"]' "$gke_state/applied.json") $(annotation service-cidr) $(annotation vpc-cidr) $(annotation vpc-id)" = "aws 172.20.0.0/16 10.0.0.0/16 vpc-0abc"
-check "and has no control plane range, no gcloud call and no network policy warning" test "$(annotation control-plane-cidr)" = absent -a ! -e "$gke_state/gcloud.log" -a "$(grep -c "$gke_warning" "$work/gboth")" = 0
+check "and has no control plane range and no gcloud call" test "$(annotation control-plane-cidr)" = absent -a ! -e "$gke_state/gcloud.log"
 cp "$work/gboth" "$work/aws-default"
 gke_run "$bootstrap" --cloud aws --context eks-context --yes --enable-data
 check "--cloud aws is the same as the default" cmp "$work/aws-default" "$work/gboth"
@@ -4709,13 +5032,13 @@ cat > "$work/clouds.txt" << 'CLOUDS'
 76-data-valkey aws gcp
 77-data-rabbitmq aws gcp
 78-data-rabbitmq-credentials aws gcp
-79-data-network-policies aws
+79-data-network-policies aws gcp
 80-apps-notifier aws gcp
 81-apps-payments aws gcp
 82-apps-orders aws gcp
 83-apps-gateway aws gcp
 84-policy-kyverno aws gcp
-85-policy-network-policies aws
+85-policy-network-policies aws gcp
 86-policy-policies aws gcp
 87-eso-operator aws
 88-eso-store aws
@@ -4728,9 +5051,9 @@ cat > "$work/clouds.txt" << 'CLOUDS'
 95-observability-loki aws gcp
 96-observability-alloy aws gcp
 97-observability-tempo aws gcp
-98-observability-network-policies aws
+98-observability-network-policies aws gcp
 99-delivery-argo-rollouts aws gcp
-100-delivery-network-policies aws
+100-delivery-network-policies aws gcp
 101-observability-remediation aws gcp
 CLOUDS
 
@@ -4752,6 +5075,8 @@ for path in secrets:
     clusters[labels["platform.example/cloud"]] = (labels, meta["annotations"])
 wanted = {line.split()[0]: line.split()[1:] for line in open(table, encoding="utf-8")}
 seen = {}
+ANNOTATION = r'index \.metadata\.annotations "platform\.example/([a-z0-9-]+)"'
+OPTIONAL = r'default "" \(' + ANNOTATION + r'\)'
 for path in sorted(pathlib.Path(apps).glob("*.yaml")):
     text = path.read_text(encoding="utf-8")
     doc = yaml.safe_load(text)
@@ -4765,9 +5090,13 @@ for path in sorted(pathlib.Path(apps).glob("*.yaml")):
         for cloud, (labels, annotations) in sorted(clusters.items()):
             if all(labels.get(k) == v for k, v in selector.get("matchLabels", {}).items()):
                 selected.append(cloud)
-                read = set(re.findall(r'metadata\.annotations "platform\.example/([a-z0-9-]+)"', text))
+                read = set(re.findall(ANNOTATION, re.sub(OPTIONAL, "", text)))
                 for key in sorted(k for k in read if "platform.example/" + k not in annotations):
                     print("BAD", path.stem, "reads the annotation", key, "which a", cloud, "cluster does not have")
+    # An annotation with an empty default may be missing on a cluster, but not on all of them.
+    for key in sorted(set(re.findall(OPTIONAL, text))):
+        if not any("platform.example/" + key in clusters[cloud][1] for cloud in selected):
+            print("BAD", path.stem, "reads the annotation", key, "which no cluster it selects has")
     seen[path.stem] = selected
 for stem in sorted(set(seen) | set(wanted), key=lambda s: int(s.split("-")[0])):
     got, want = seen.get(stem), wanted.get(stem)
@@ -4785,14 +5114,26 @@ else
   done < "$work/clouds.out"
   check "every ApplicationSet was looked at" test "$(grep -c '^OK' "$work/clouds.out")" = "$(grep -l '^kind: ApplicationSet$' platform/argocd/apps/*.yaml | wc -l | tr -d ' ')"
 
+  for app in 79-data 85-policy 98-observability 100-delivery; do
+    check "$app-network-policies picks the rules by the cloud label and passes the control plane range, which may be missing" test "$(grep -c -F \
+      -e "- 'values-{{ index .metadata.labels \"platform.example/cloud\" }}.yaml'" \
+      -e "value: '{{ default \"\" (index .metadata.annotations \"platform.example/control-plane-cidr\") }}'" \
+      "platform/argocd/apps/$app-network-policies.yaml")" = 2
+  done
+
   # The check has to be able to fail, both ways, and for an annotation the bootstrap does not write.
   mkdir -p "$work/clouds-apps"
   cp platform/argocd/apps/*.yaml "$work/clouds-apps/"
   sed '/platform.example\/cloud: aws/d' platform/argocd/apps/50-aws-load-balancer-controller.yaml > "$work/clouds-apps/50-aws-load-balancer-controller.yaml"
   awk '{ print } /platform.example\/data: "true"/ { print "            platform.example/cloud: aws" }' platform/argocd/apps/75-data-postgres.yaml > "$work/clouds-apps/75-data-postgres.yaml"
+  sed 's/default "" (\(index [^)]*control-plane-cidr"\))/\1/' platform/argocd/apps/79-data-network-policies.yaml > "$work/clouds-apps/79-data-network-policies.yaml"
   "$contract_py" "$work/clouds.py" "$work/clouds-apps" "$work/clouds.txt" "$work/secret-aws.json" "$work/secret-gcp.json" > "$work/clouds.out" 2>&1 || true
   check "an AWS-only ApplicationSet that selects a gcp cluster is found" grep -q '^BAD 50-aws-load-balancer-controller selects aws and gcp' "$work/clouds.out"
   check "and so is a cloud-agnostic one that leaves gcp out" grep -q '^BAD 75-data-postgres selects aws (' "$work/clouds.out"
+  sed 's/control-plane-cidr") }}/control-plane-range") }}/' platform/argocd/apps/85-policy-network-policies.yaml > "$work/clouds-apps/85-policy-network-policies.yaml"
+  "$contract_py" "$work/clouds.py" "$work/clouds-apps" "$work/clouds.txt" "$work/secret-aws.json" "$work/secret-gcp.json" > "$work/clouds-optional.out" 2>&1 || true
+  check "an optional annotation that no cluster has is found" grep -q '^BAD 85-policy-network-policies reads the annotation control-plane-range which no cluster it selects has' "$work/clouds-optional.out"
+  check "and an annotation only a gcp cluster has, read on every cluster" grep -q '^BAD 79-data-network-policies reads the annotation control-plane-cidr which a aws cluster does not have' "$work/clouds.out"
   check "and an annotation a gcp cluster does not have" grep -q '^BAD 50-aws-load-balancer-controller reads the annotation vpc-id which a gcp cluster does not have' "$work/clouds.out"
 fi
 

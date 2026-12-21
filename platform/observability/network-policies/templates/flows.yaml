@@ -21,7 +21,7 @@ spec:
         - podSelector:
             matchLabels:
               {{- toYaml $to | nindent 14 }}
-        {{- if $flow.service }}
+        {{- if and $flow.service (not (include "np.gke" $)) }}
         - ipBlock:
             cidr: {{ include "np.serviceCidr" $ }}
         {{- end }}

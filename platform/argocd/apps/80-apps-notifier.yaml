@@ -37,8 +37,10 @@ spec:
             - ../values/images.yaml
             - ../values/notifier.yaml
             - '../values/notifier-{{ default "memory" (index .metadata.labels "platform.example/apps-profile") }}.yaml'
+            - '../values/cloud-{{ index .metadata.labels "platform.example/cloud" }}.yaml'
           parameters:
-            # The address range of the cluster's Services, for the egress rules of the network policies.
+            # The address range of the cluster's Services, for the egress rules of the network policies. The chart uses it on EKS only
+            # (values/cloud-gcp.yaml turns it off for GKE).
             - name: networkPolicy.serviceCidr
               value: '{{ index .metadata.annotations "platform.example/service-cidr" }}'
               forceString: true

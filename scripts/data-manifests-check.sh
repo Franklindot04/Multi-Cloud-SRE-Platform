@@ -104,6 +104,16 @@ else
     contracts=$((contracts + 1))
   done
 
+  # The network policies in both clouds: the policy contract, no hook, and only what the AppProject allows.
+  np=platform/data/network-policies
+  for cloud in aws gcp; do
+    helm template data-network-policies "$np" --namespace data -f "$np/values-$cloud.yaml" -f "$np/ci/$cloud-params.yaml" > "$contract_work/np.yaml" || status=1
+    "$contract_py" scripts/chart-contract-check.py network-policies "$np [$cloud]" "$cloud" < "$contract_work/np.yaml" || status=1
+    "$contract_py" scripts/chart-contract-check.py hooks "$np [$cloud]" < "$contract_work/np.yaml" || status=1
+    "$contract_py" scripts/chart-contract-check.py project-fit "$np [$cloud]" platform/argocd/bootstrap/appproject-platform-data.yaml data < "$contract_work/np.yaml" || status=1
+    contracts=$((contracts + 1))
+  done
+
   # PostgreSQL: two instances in the standard profile (a primary and an asynchronous replica), one when the value says so, three in the
   # high availability profile.
   pg=platform/data/postgres

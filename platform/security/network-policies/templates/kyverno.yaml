@@ -1,4 +1,5 @@
 {{- if .Values.enabled }}
+{{- $gke := include "np.gke" . }}
 {{- range $name := .Values.webhook.pods }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -9,9 +10,13 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-2"
 spec:
+  {{- if $gke }}
+  # The control plane reaches pods through the Konnectivity tunnel, so the API server's call comes from one of the agent pods.
+  {{- else }}
   # The API server calls the webhook from its network interfaces, which are in the VPC subnets, straight to the pod (the
   # Service in front of it is translated before the connection reaches the pod). A pod selector cannot name the API server, so
   # the source is the VPC range, on the webhook port only.
+  {{- end }}
   podSelector:
     matchLabels:
       {{- toYaml (get $.Values.pods $name) | nindent 6 }}
@@ -19,8 +24,12 @@ spec:
     - Ingress
   ingress:
     - from:
+        {{- if $gke }}
+        {{- include "np.peer" (dict "namespace" $.Values.konnectivity.namespace "labels" $.Values.konnectivity.podLabels) | nindent 8 }}
+        {{- else }}
         - ipBlock:
             cidr: {{ include "np.vpcCidr" $ }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ $.Values.webhook.port }}
@@ -59,9 +68,16 @@ metadata:
     # Read by scripts/chart-contract-check.py: the one policy that may open a /0 range, and only on one port.
     platform.example/internet-egress: "image signature checks need a registry and the Sigstore services, which are public addresses"
 spec:
+  {{- if $gke }}
+  # Image signature and attestation checks (later): a registry, and for keyless verification the Sigstore services. They are
+  # public addresses that no pod selector can name. A range that holds one node address can open every node, and "except" does
+  # not close them again, so this is not 0.0.0.0/0 with exceptions: it lists the ranges that are left when the private ranges,
+  # the VPC and the control plane are cut out. TCP 443 only, for the admission controller only.
+  {{- else }}
   # Image signature and attestation checks (later): a registry, and for keyless verification the Sigstore services. They are
   # public addresses that no pod selector can name, so this is an ipBlock of every address on TCP 443 only, for the admission
   # controller only, without the VPC and Service ranges (which have their own rules).
+  {{- end }}
   podSelector:
     matchLabels:
       {{- toYaml (get $.Values.pods $name) | nindent 6 }}
@@ -69,11 +85,18 @@ spec:
     - Egress
   egress:
     - to:
+        {{- if $gke }}
+        {{- range $cidr := include "np.internetRanges" $ | trim | splitList "\n" }}
+        - ipBlock:
+            cidr: {{ $cidr }}
+        {{- end }}
+        {{- else }}
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
               - {{ include "np.vpcCidr" $ }}
               - {{ include "np.serviceCidr" $ }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ $.Values.internetEgress.port }}

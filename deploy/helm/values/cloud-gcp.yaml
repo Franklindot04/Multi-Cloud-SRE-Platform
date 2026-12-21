@@ -1,5 +1,17 @@
 ---
-# GCP overlay, used by the gateway only. The ingress stays disabled; this selects the built-in GKE ingress
-# annotations and BackendConfig when it is enabled.
+# GCP overlay, used by every service.
+#
+# The ingress stays disabled; this selects the built-in GKE ingress annotations and BackendConfig when it is enabled. Only the
+# gateway has one.
 ingress:
   cloud: gcp
+
+# GKE Dataplane V2 matches a policy after the Service address is translated to a pod, and an ipBlock never matches a pod or a
+# Service (docs/adr/0032-network-policies-on-dataplane-v2.md). The pod selectors are enough and the Service range is not used.
+networkPolicy:
+  matchServiceAddresses: false
+  dns:
+    # NodeLocal DNSCache is on by default in current GKE versions: a query for the Service kube-dns then ends at the cache pod of the
+    # node, so the DNS rule names those pods as well as kube-dns.
+    nodeLocalPodLabels:
+      k8s-app: node-local-dns

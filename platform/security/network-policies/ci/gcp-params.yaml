@@ -1,0 +1,5 @@
+---
+# Fixture values standing in for the Helm parameters that Argo CD supplies from the cluster secret, on a GKE cluster (documentation
+# ranges). Use them together with ../values-gcp.yaml.
+vpcCidr: 192.0.2.0/24
+controlPlaneCidr: 198.51.100.16/28

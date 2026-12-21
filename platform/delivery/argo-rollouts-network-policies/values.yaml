@@ -6,20 +6,34 @@
 # must work; see docs/runbooks/network-policies.md.
 enabled: true
 
+# Which network plugin the rules are written for: aws (the VPC CNI on EKS) or gcp (Dataplane V2 on GKE). Argo CD adds the value file of
+# the cluster's cloud (values-aws.yaml or values-gcp.yaml). The two match addresses differently, so some rules have another
+# shape; which pods may talk to each other is the same (docs/adr/0032-network-policies-on-dataplane-v2.md).
+cloud: aws
+
 namespace: argo-rollouts
 
 # The address range of the cluster's Services. The VPC CNI network policy agent matches an egress rule against the address the
 # pod connects to, which for a Service (the Kubernetes API, the cluster DNS, the Prometheus Service) is its ClusterIP, translated to a pod
 # only afterwards. So the API server is reached by port 443 to this range (the Service "kubernetes"), DNS gets it next to the DNS pods, and
 # Prometheus gets it next to its pods. Argo CD passes it from the cluster annotation platform.example/service-cidr, which
-# scripts/bootstrap-argocd.sh writes from the Terraform output service_cidr_block. It is never committed, and the chart refuses to render
-# without it.
+# scripts/bootstrap-argocd.sh writes from the Terraform output service_cidr_block. It is never committed, and with cloud: aws the chart
+# refuses to render without it.
 serviceCidr: ""
+
+# The address range of the GKE control plane, for the API server with cloud: gcp. There the Service "kubernetes" is translated to an
+# address in this range before the policy is evaluated, so TCP 443 to this range takes the place of the Service range.
+# Argo CD passes it from the cluster annotation platform.example/control-plane-cidr (Terraform output master_ipv4_cidr). It is
+# never committed, and with cloud: gcp the chart refuses to render without it. Not used with cloud: aws.
+controlPlaneCidr: ""
 
 dns:
   namespace: kube-system
   podLabels:
     k8s-app: kube-dns
+  # The pods of NodeLocal DNSCache, which answer in place of kube-dns on GKE. Only used with cloud: gcp.
+  nodeLocalPodLabels:
+    k8s-app: node-local-dns
 
 # Where Prometheus runs. It scrapes the metrics port of the controller, by pod address.
 prometheus:

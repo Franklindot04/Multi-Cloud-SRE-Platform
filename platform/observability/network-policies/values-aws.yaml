@@ -1,0 +1,3 @@
+---
+# EKS: the rules for the network policy agent of the VPC CNI (docs/adr/0024-network-policies.md).
+cloud: aws

@@ -10,7 +10,9 @@ Pods in this chart never call the Kubernetes API.
 Egress to a Service: the network policy agent of the VPC CNI matches egress against the ClusterIP the pod connects to, not
 against the pod behind it. Every egress rule therefore has two peers, the pods (for traffic that goes to a pod address) and
 the Service address range, both on the same port. The destination's ingress policy, matched against the pod, still decides
-who may connect.
+who may connect. GKE Dataplane V2 matches the pod after the translation, and an ipBlock never matches a pod or a Service there
+(docs/adr/0032-network-policies-on-dataplane-v2.md); values/cloud-gcp.yaml sets matchServiceAddresses to false, which leaves the
+second peer out.
 */ -}}
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy -}}
@@ -57,6 +59,14 @@ spec:
           podSelector:
             matchLabels:
               {{- toYaml $np.dns.podLabels | nindent 14 }}
+        {{- with $np.dns.nodeLocalPodLabels }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+        {{- end }}
         {{- if $np.matchServiceAddresses }}
         - ipBlock:
             cidr: {{ $serviceCidr }}
@@ -225,8 +235,9 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-2"
 spec:
-  # The load balancer targets the pod IPs directly and its traffic comes from addresses in the VPC, so a pod selector
-  # cannot name it. The CIDR is supplied by the cluster, not committed.
+  # The load balancer targets the pod IPs directly and its traffic comes from addresses in the VPC (AWS) or from the ranges
+  # Google publishes for its load balancers and health checks (GKE), so a pod selector cannot name it. The CIDRs are supplied by the
+  # cluster, not committed.
   podSelector:
     matchLabels:
       {{- include "service.selectorLabels" . | nindent 6 }}

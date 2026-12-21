@@ -3,6 +3,7 @@
 The allow rules are applied first (sync wave -2) and the default deny after them (wave -1), so the deny never lands
 without them. Kubelet probes and kubectl port-forward do not use the pod network and need no rule.
 */ -}}
+{{- $gke := include "np.gke" . -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -31,9 +32,14 @@ spec:
   egress:
     - to:
         {{- include "np.peer" (dict "namespace" .Values.dns.namespace "labels" .Values.dns.podLabels) | nindent 8 }}
+        {{- if $gke }}
+        # NodeLocal DNSCache: a query for the DNS Service ends at the cache pod of the node.
+        {{- include "np.peer" (dict "namespace" .Values.dns.namespace "labels" .Values.dns.nodeLocalPodLabels) | nindent 8 }}
+        {{- else }}
         # The cluster DNS is a Service: the agent sees its ClusterIP.
         - ipBlock:
             cidr: {{ include "np.serviceCidr" . }}
+        {{- end }}
       ports:
         - protocol: UDP
           port: 53
@@ -49,9 +55,14 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "-2"
 spec:
+  {{- if $gke }}
+  # The Service "kubernetes" is translated to the address of the control plane before the policy is evaluated. The rule is TCP
+  # 443 to the control plane range, given only to the pods that call the API, not to the namespace.
+  {{- else }}
   # The API server is reached through the Service "kubernetes", and the agent matches egress against that ClusterIP, not
   # against the network interfaces behind it. The rule is TCP 443 to the Service range, given only to the pods that call the
   # API, not to the namespace.
+  {{- end }}
   podSelector:
     {{- if $target.matchLabels }}
     matchLabels:
@@ -66,7 +77,7 @@ spec:
   egress:
     - to:
         - ipBlock:
-            cidr: {{ include "np.serviceCidr" $ }}
+            cidr: {{ if $gke }}{{ include "np.controlPlaneCidr" $ }}{{ else }}{{ include "np.serviceCidr" $ }}{{ end }}
       ports:
         - protocol: TCP
           port: 443

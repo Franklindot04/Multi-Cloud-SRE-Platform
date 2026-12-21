@@ -4,4 +4,4 @@ description: Default-deny network policies for the kyverno namespace, with the a
 type: application
 version: 0.1.0
 annotations:
-  platform/clouds: "aws"
+  platform/clouds: "aws,gcp"

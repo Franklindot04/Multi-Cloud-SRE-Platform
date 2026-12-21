@@ -75,7 +75,7 @@ Options:
                            --enable-apps and --apps-profile data the gateway becomes a canary Rollout in place of its
                            Deployment (with an analysis of the canary on Prometheus when --enable-observability is also
                            set). Off by default. Requests 50m CPU and 64Mi of memory (one replica; values-ha.yaml has
-                           two). The network policies need the Service range from the cluster Secret: see
+                           two). The network policies need the address ranges of the cluster Secret: see
                            platform/delivery/argo-rollouts/README.md and deploy/helm/README.md
   --enable-remediation     label the cluster so the remediation service is deployed to the observability namespace and
                            Alertmanager sends it the assist alerts of docs/remediation/catalogue.md; needs
@@ -295,19 +295,6 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   info "dry run: nothing will be read from or changed in any cluster, cloud account or Terraform state"
-fi
-
-# The policy charts of these namespaces select EKS clusters only for now. The services are not in the list: their chart carries its own
-# policies, on both clouds. The warning comes before the confirmation prompt, so it can still change the answer.
-if [ "$CLOUD" = "gcp" ]; then
-  open_namespaces=""
-  [ "$ENABLE_DATA" -eq 0 ] || open_namespaces="$open_namespaces, data"
-  [ "$ENABLE_OBSERVABILITY" -eq 0 ] || open_namespaces="$open_namespaces, observability"
-  [ "$ENABLE_POLICY" -eq 0 ] || open_namespaces="$open_namespaces, kyverno"
-  [ "$ENABLE_PROGRESSIVE_DELIVERY" -eq 0 ] || open_namespaces="$open_namespaces, argo-rollouts"
-  if [ -n "$open_namespaces" ]; then
-    warn "no default-deny network policy on this cluster yet in: ${open_namespaces#, } (their policy charts are for EKS only; any pod can reach the pods there)"
-  fi
 fi
 
 # Run a command, or only print it in dry-run mode.
@@ -613,10 +600,10 @@ if [ "$ENABLE_DATA" -eq 1 ]; then
   info "data layer enabled (profile: $DATA_PROFILE): its volumes are not managed by Terraform; see docs/runbooks/data-layer.md for teardown"
 fi
 if [ "$ENABLE_POLICY" -eq 1 ]; then
-  info "policy engine enabled: Kyverno (admission, background, cleanup and reports controllers, no policies) in the kyverno namespace, requests 225m CPU and 320Mi of memory; its webhooks fail open and skip kube-system, kube-node-lease, argocd and kyverno; the network policies need the VPC and Service ranges from the cluster Secret; see platform/security/kyverno/README.md"
+  info "policy engine enabled: Kyverno (admission, background, cleanup and reports controllers, no policies) in the kyverno namespace, requests 225m CPU and 320Mi of memory; its webhooks fail open and skip kube-system, kube-node-lease, argocd and kyverno; the network policies need the address ranges from the cluster Secret; see platform/security/kyverno/README.md"
 fi
 if [ "$ENABLE_PROGRESSIVE_DELIVERY" -eq 1 ]; then
-  info "progressive delivery enabled: the Argo Rollouts controller (one replica, requests 50m CPU and 64Mi of memory, no dashboard, no notifications) in the argo-rollouts namespace; the controller deploys no Rollout itself (with --enable-apps and --apps-profile data the gateway becomes a canary Rollout, with its analysis when observability is enabled too); the network policies need the Service range from the cluster Secret; see platform/delivery/argo-rollouts/README.md"
+  info "progressive delivery enabled: the Argo Rollouts controller (one replica, requests 50m CPU and 64Mi of memory, no dashboard, no notifications) in the argo-rollouts namespace; the controller deploys no Rollout itself (with --enable-apps and --apps-profile data the gateway becomes a canary Rollout, with its analysis when observability is enabled too); the network policies need the address ranges from the cluster Secret; see platform/delivery/argo-rollouts/README.md"
 fi
 if [ "$ENABLE_EXTERNAL_SECRETS" -eq 1 ]; then
   info "external secrets enabled: the External Secrets Operator (controller, webhook and certificate controller, requests 100m CPU and 228Mi of memory) in the external-secrets namespace, and the ClusterSecretStore aws-parameter-store for the parameters under $SECRETS_PREFIX in $REGION; it signs in with its IAM role and holds no credential; its validating webhooks fail open; no ExternalSecret is deployed by it, and the values are written by scripts/seed-secrets.sh; see platform/security/external-secrets/README.md"

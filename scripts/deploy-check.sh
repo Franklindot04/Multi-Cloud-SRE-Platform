@@ -16,7 +16,8 @@
 #      no Job that creates Secrets is a Helm hook and the credential copy chart is not hooks only
 #   5. network policies (scripts/chart-contract-check.py network-policies): every pod of every service render is covered by a
 #      default deny for ingress and egress, the allows are applied before the deny, nothing is open to a whole range, and
-#      an enabled ingress needs the load balancer's source range
+#      an enabled ingress needs the load balancer's source range. On GCP the services render without the Service range, and a range
+#      that is passed anyway does not reach a policy
 #   6. resilience (scripts/chart-contract-check.py scaling): the replicas or the autoscaler of every service and profile are the ones
 #      below, a PodDisruptionBudget exists only for more than one replica, the pods spread over nodes and zones, and the grace period
 #      covers the drain. A service whose state is in memory (the notifier, and everything in the memory profile except the
@@ -121,6 +122,7 @@ else
   }
 
   # Fixture for what Argo CD supplies from the cluster secret: the Service range of the network policies (a documentation range).
+  # Argo CD passes it in both clouds; the values for GCP do not use it, and a GCP render must not depend on it.
   service_cidr=(--set networkPolicy.serviceCidr=203.0.113.0/24)
 
   echo "==> helm lint"
@@ -146,8 +148,18 @@ else
     for svc in $services; do
       for profile in $profiles; do
         args=(-f "$values/images.yaml" -f "$values/$svc.yaml" -f "$values/$svc-$profile.yaml")
-        [ "$svc" != "gateway" ] || args+=(-f "$values/cloud-$cloud.yaml")
+        args+=(-f "$values/cloud-$cloud.yaml")
         label="$svc/$profile/$cloud"
+        if [ "$cloud" = gcp ]; then
+          if ! helm template "$svc" "$chart" --namespace shop "${args[@]}" > "$work/norange.yaml" 2> "$work/render.err"; then
+            echo "    FAIL [$label] helm template without the Service range"
+            cat "$work/render.err"
+            status=1
+          elif ! helm template "$svc" "$chart" --namespace shop "${args[@]}" -f "$chart/ci/gcp-params.yaml" | cmp -s - "$work/norange.yaml"; then
+            echo "    FAIL [$label] the Service range changes the render"
+            status=1
+          fi
+        fi
         if helm template "$svc" "$chart" --namespace shop "${args[@]}" "${service_cidr[@]}" > "$work/render.yaml" 2> "$work/render.err"; then
           validate "$label" "$cloud" "$work/render.yaml"
           [ -z "$py" ] || "$py" scripts/chart-contract-check.py network-policies "$label" < "$work/render.yaml" || status=1

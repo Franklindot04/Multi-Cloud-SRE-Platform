@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-01
 - Updated: 2026-11-02, after a run on a real cluster (how the policy agent matches egress, and the Service range that follows from it)
+- Updated: 2026-12-21, how the rules are written for GKE Dataplane V2 is in [ADR-0032](0032-network-policies-on-dataplane-v2.md); the rest of this record stands
 
 ## Context
 
@@ -20,7 +21,7 @@ Enforcement
 
 - The `vpc-cni` add-on gets `enableNetworkPolicy: "true"` in its configuration values, from the module variable `enable_network_policy` (default true). That starts the network policy agent in the `aws-node` pods. It needs add-on 1.14.0-eksbuild.3 or later, Kubernetes 1.25 or later and nodes with kernel 5.10 or later; the module already uses the newest compatible add-on, and the Amazon Linux 2023 nodes qualify.
 - The default enforcement mode is kept (`standard`). In it a new pod starts with all traffic allowed until the agent has programmed its policies, a short window. Strict mode would close that window, but it needs a policy for every endpoint a pod reaches including CoreDNS, in a namespace this change does not cover (kube-system), so it is not used. A pod that must never have that window needs strict mode, and that is a later decision.
-- GKE enforces policies with Dataplane V2 ([ADR-0009](0009-gke-cluster-design.md)). The service chart's policies apply there too; the policy charts for `data` and `observability` are for EKS only, because they open the API server and the other Services by the Service range of an EKS cluster. The service chart has a switch, `networkPolicy.matchServiceAddresses` (default true), that leaves the Service-range rules out for a network plugin that matches egress after the address is translated. GKE Dataplane V2 is expected to be one, but that has not been tried.
+- GKE enforces policies with Dataplane V2 ([ADR-0009](0009-gke-cluster-design.md)). The service chart's policies apply there too; the policy charts for `data` and `observability` were for EKS only at first, because they open the API server and the other Services by the Service range of an EKS cluster ([ADR-0032](0032-network-policies-on-dataplane-v2.md) gives them a mode for GKE). The service chart has a switch, `networkPolicy.matchServiceAddresses` (default true), that leaves the Service-range rules out for a network plugin that matches egress after the address is translated. GKE Dataplane V2 is expected to be one, but that has not been tried.
 
 Where the policies live
 

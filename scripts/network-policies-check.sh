@@ -10,8 +10,10 @@
 #   3. the flows of scripts/tests/fixtures/network-policies/flows.yaml, evaluated against the rendered policies with the standard
 #      NetworkPolicy semantics (scripts/network-policy-flows.py): every connection the services and the platform need is
 #      allowed, and the connections that must stay closed are denied, for the data and the memory profile of the services.
-#      This proves the policies mean what we intend; whether the VPC CNI policy agent behaves the same is for a cluster
-#   4. the policy charts refuse to render without the address ranges, which Argo CD supplies from the cluster
+#      This proves the policies mean what we intend; whether the VPC CNI policy agent behaves the same is for a cluster.
+#      The same flows are evaluated a second time for GKE Dataplane V2 (docs/adr/0032-network-policies-on-dataplane-v2.md), with the
+#      policies the charts render for GKE: every namespace but external-secrets, whose operator is refused there
+#   4. the policy charts refuse to render without the address ranges their cloud needs, which Argo CD supplies from the cluster
 #
 # The kyverno namespace (platform/security/network-policies) and the external-secrets namespace
 # (platform/security/external-secrets-network-policies) and the argo-rollouts namespace (platform/delivery/argo-rollouts-network-policies) are covered
@@ -85,6 +87,34 @@ helm template delivery-network-policies platform/delivery/argo-rollouts-network-
   -f platform/delivery/argo-rollouts-network-policies/ci/aws-params.yaml > "$work/rollouts-policies.yaml" || status=1
 "$py" "$check" network-policies "argo-rollouts" < "$work/rollouts-policies.yaml" || status=1
 
+# The platform namespaces on GKE.
+gke_charts=(data:platform/data/network-policies observability:platform/observability/network-policies
+  kyverno:platform/security/network-policies argo-rollouts:platform/delivery/argo-rollouts-network-policies)
+for entry in "${gke_charts[@]}"; do
+  ns="${entry%%:*}" chart="${entry#*:}"
+  helm template check "$chart" --namespace "$ns" -f "$chart/values-gcp.yaml" -f "$chart/ci/gcp-params.yaml" > "$work/gke-$ns-policies.yaml" || status=1
+  "$py" "$check" network-policies "$ns (gcp)" gcp < "$work/gke-$ns-policies.yaml" || status=1
+  if helm template check "$chart" --namespace "$ns" -f "$chart/values-gcp.yaml" -f "$chart/ci/gcp-params.yaml" --set serviceCidr="$service_cidr" \
+    | grep -q "$service_cidr"; then
+    echo "    FAIL $ns (gcp) has the Service range in a rule, which matches nothing on Dataplane V2"
+    status=1
+  fi
+done
+
+# The services on GKE: no Service range, and no address range in any rule.
+for profile in data memory; do
+  for svc in gateway orders payments notifier; do
+    out="$work/gke-$profile-$svc.yaml"
+    helm template "$svc" deploy/helm/service --namespace shop -f "$values/images.yaml" -f "$values/$svc.yaml" -f "$values/$svc-$profile.yaml" \
+      -f "$values/cloud-gcp.yaml" -f deploy/helm/service/ci/gcp-params.yaml > "$out" || status=1
+    "$py" "$check" network-policies "shop/$svc (gcp, $profile)" < "$out" || status=1
+    if grep -q 'ipBlock' "$out"; then
+      echo "    FAIL shop/$svc (gcp, $profile) has an ipBlock, which matches no pod and no Service on Dataplane V2"
+      status=1
+    fi
+  done
+done
+
 echo "==> labels and namespaces used by the policies"
 obs=platform/observability
 data=platform/data
@@ -114,6 +144,17 @@ helm template data-cnpg-operator "$data/cloudnative-pg" --namespace cnpg-system 
   cat "$OLDPWD/$data/rabbitmq-operator/cluster-operator.yml"
 ) > "$work/all.yaml"
 "$py" "$check" policy-labels "all charts" kube-system observability shop data kyverno external-secrets argo-rollouts argocd cnpg-system rabbitmq-system < "$work/all.yaml" || status=1
+# The same for GKE: other policies, the same workloads, and the pods that GKE itself runs.
+(
+  cd "$work"
+  cat gke-data-gateway.yaml gke-data-orders.yaml gke-data-payments.yaml gke-data-notifier.yaml gke-*-policies.yaml kyverno.yaml eso.yaml rollouts.yaml \
+    stack.yaml obs-secrets.yaml collector.yaml monitors.yaml loki.yaml alloy.yaml tempo.yaml remediation.yaml data-secrets.yaml postgres.yaml valkey.yaml cnpg.yaml
+  printf '\n---\n'
+  cat "$OLDPWD/$data/rabbitmq-operator/cluster-operator.yml"
+  printf '\n---\n'
+  cat "$OLDPWD/scripts/tests/fixtures/network-policies/gke-system-pods.yaml"
+) > "$work/all-gke.yaml"
+"$py" "$check" policy-labels "all charts (gcp)" kube-system observability shop data kyverno external-secrets argo-rollouts argocd cnpg-system rabbitmq-system < "$work/all-gke.yaml" || status=1
 
 echo "==> flows"
 for svc in gateway orders payments notifier; do
@@ -121,18 +162,29 @@ for svc in gateway orders payments notifier; do
     --set networkPolicy.serviceCidr="$service_cidr" > "$work/shop-memory-$svc.yaml" || status=1
 done
 flows="scripts/tests/fixtures/network-policies/flows.yaml"
-others=("data:$work/data-policies.yaml" "observability:$work/observability-policies.yaml" "kyverno:$work/kyverno-policies.yaml"
-  "kyverno:$work/kyverno.yaml" "external-secrets:$work/eso-policies.yaml" "external-secrets:$work/eso.yaml" "argo-rollouts:$work/rollouts-policies.yaml" "argo-rollouts:$work/rollouts.yaml" "observability:$work/stack.yaml"
+policies=("data:$work/data-policies.yaml" "observability:$work/observability-policies.yaml" "kyverno:$work/kyverno-policies.yaml"
+  "external-secrets:$work/eso-policies.yaml" "argo-rollouts:$work/rollouts-policies.yaml")
+# The workloads the policies select. Their pod labels are the same in both clouds.
+workloads=("kyverno:$work/kyverno.yaml" "external-secrets:$work/eso.yaml" "argo-rollouts:$work/rollouts.yaml" "observability:$work/stack.yaml"
   "observability:$work/obs-secrets.yaml" "observability:$work/collector.yaml" "observability:$work/loki.yaml"
   "observability:$work/alloy.yaml" "observability:$work/tempo.yaml" "observability:$work/remediation.yaml" "data:$work/data-secrets.yaml" "data:$work/postgres.yaml"
   "data:$work/valkey.yaml" "cnpg-system:$work/cnpg.yaml" "rabbitmq-system:$work/rabbitmq-operator.yaml")
 cp "$data/rabbitmq-operator/cluster-operator.yml" "$work/rabbitmq-operator.yaml"
 "$py" scripts/network-policy-flows.py --profile data "$flows" \
   "shop:$work/shop-gateway.yaml" "shop:$work/shop-orders.yaml" "shop:$work/shop-payments.yaml" "shop:$work/shop-notifier.yaml" \
-  "${others[@]}" || status=1
+  "${policies[@]}" "${workloads[@]}" || status=1
 "$py" scripts/network-policy-flows.py --profile memory "$flows" \
   "shop:$work/shop-memory-gateway.yaml" "shop:$work/shop-memory-orders.yaml" "shop:$work/shop-memory-payments.yaml" "shop:$work/shop-memory-notifier.yaml" \
-  "${others[@]}" || status=1
+  "${policies[@]}" "${workloads[@]}" || status=1
+
+# GKE Dataplane V2: the policies of the namespaces listed for it in the matrix.
+gke_policies=()
+for entry in "${gke_charts[@]}"; do gke_policies+=("${entry%%:*}:$work/gke-${entry%%:*}-policies.yaml"); done
+for profile in data memory; do
+  "$py" scripts/network-policy-flows.py --dataplane gke-dataplane-v2 --profile "$profile" "$flows" \
+    "shop:$work/gke-$profile-gateway.yaml" "shop:$work/gke-$profile-orders.yaml" "shop:$work/gke-$profile-payments.yaml" "shop:$work/gke-$profile-notifier.yaml" \
+    "${gke_policies[@]}" "${workloads[@]}" || status=1
+done
 
 echo "==> the policy charts need the address ranges"
 # The Service range is required by every policy chart (a deny must not land without the rule for DNS and the API), and the
@@ -176,6 +228,24 @@ fi
 
 if helm template check platform/delivery/argo-rollouts-network-policies > /dev/null 2>&1; then
   echo "    FAIL platform/delivery/argo-rollouts-network-policies rendered without serviceCidr"
+  status=1
+fi
+
+# On GKE every chart needs the control plane range, and the Kyverno chart also the VPC range, which its internet rule cuts out.
+for entry in "${gke_charts[@]}"; do
+  chart="${entry#*:}"
+  if helm template check "$chart" -f "$chart/values-gcp.yaml" --set vpcCidr=192.0.2.0/24 --set serviceCidr="$service_cidr" > /dev/null 2>&1; then
+    echo "    FAIL $chart rendered for GKE without controlPlaneCidr"
+    status=1
+  fi
+  if helm template check "$chart" -f "$chart/ci/gcp-params.yaml" --set cloud=other --set serviceCidr="$service_cidr" --set vpcCidr=192.0.2.0/24 > /dev/null 2>&1; then
+    echo "    FAIL $chart rendered for an unknown cloud"
+    status=1
+  fi
+done
+if helm template check platform/security/network-policies -f platform/security/network-policies/values-gcp.yaml \
+  --set controlPlaneCidr=198.51.100.16/28 > /dev/null 2>&1; then
+  echo "    FAIL platform/security/network-policies rendered for GKE without vpcCidr (the internet rule has to leave the nodes out)"
   status=1
 fi
 

@@ -1,9 +1,11 @@
 ---
 # Default-deny network policies for the data namespace and the allow rules of PostgreSQL, Valkey and RabbitMQ. Wave 9: after
-# the data layer (waves 5 to 8). Only EKS clusters get it. The VPC CNI network policy agent matches egress against Service
-# addresses, so the chart allows the Service range (DNS, the API server, the PostgreSQL Service) on the ports it needs. The range
-# comes from the cluster annotation platform.example/service-cidr (written by scripts/bootstrap-argocd.sh), never from Git.
-# Inside the Application the allow rules are applied (sync wave -2) before the deny (wave -1), so a deny never lands without them.
+# the data layer (waves 5 to 8). On EKS and GKE; the value file of the cloud picks the shape of the rules. The VPC CNI matches
+# egress against Service addresses, so on EKS the chart allows the Service range (DNS, the API server, the PostgreSQL Service) on the
+# ports it needs. Dataplane V2 matches the pods, so on GKE only the API server needs a range, the one of the control plane. The ranges
+# come from the cluster annotations platform.example/service-cidr and platform.example/control-plane-cidr (written by
+# scripts/bootstrap-argocd.sh), never from Git. Inside the Application the allow rules are applied (sync wave -2) before the deny
+# (wave -1), so a deny never lands without them.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -20,7 +22,6 @@ spec:
           matchLabels:
             platform.example/managed: "true"
             platform.example/data: "true"
-            platform.example/cloud: aws
   template:
     metadata:
       name: 'data-network-policies-{{ .nameNormalized }}'
@@ -38,9 +39,15 @@ spec:
           releaseName: data-network-policies
           valueFiles:
             - values.yaml
+            - 'values-{{ index .metadata.labels "platform.example/cloud" }}.yaml'
           parameters:
             - name: serviceCidr
               value: '{{ index .metadata.annotations "platform.example/service-cidr" }}'
+              forceString: true
+            # The range of the GKE control plane, for the rules to the API server. Only a GKE cluster has the annotation; it is empty on
+            # EKS, where the chart does not use it, and on GKE the chart refuses to render without it.
+            - name: controlPlaneCidr
+              value: '{{ default "" (index .metadata.annotations "platform.example/control-plane-cidr") }}'
               forceString: true
       destination:
         server: '{{ .server }}'

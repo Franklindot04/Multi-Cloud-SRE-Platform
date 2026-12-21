@@ -4,7 +4,7 @@
 It models the standard semantics of NetworkPolicy, reads the pods from the rendered workloads (and from the matrix, for
 the pods that operators create), and evaluates every flow of a matrix file against the rendered policies. It proves that
 the policies mean what we intend under the standard semantics. It does not prove that the network plugin (the VPC CNI
-policy agent) behaves that way; that is for a cluster (docs/runbooks/network-policies.md).
+policy agent, or GKE Dataplane V2) behaves that way; that is for a cluster (docs/runbooks/network-policies.md).
 
 The semantics that are modelled:
 
@@ -18,12 +18,17 @@ The semantics that are modelled:
   - Peers: podSelector (matchLabels, matchExpressions In, NotIn, Exists, DoesNotExist) alone selects pods of the policy's
     namespace; namespaceSelector alone selects every pod of the namespaces whose labels match (the label
     kubernetes.io/metadata.name is always there); both in one peer select the pods that match the podSelector in those
-    namespaces; ipBlock matches an address in the range and not in "except" (and applies to a pod's address too).
+    namespaces; ipBlock matches an address in the range and not in "except" (and, with the VPC CNI, applies to a pod's address
+    too).
   - Ports: no ports (or an empty list) means every port and protocol; a rule port has a protocol (TCP by default) and an
     optional port, with endPort for a range; no port number means every port of that protocol. Named ports are not
     supported and stop the check.
   - An empty or missing from/to list means every peer; a missing ingress/egress section means no rule, which with the
     policy type means nothing is allowed.
+
+Dataplanes. The network plugins match some addresses differently, so the evaluation has a mode (--dataplane): aws-vpc-cni, the
+default, and gke-dataplane-v2. The part of the matrix under "dataplanes" says what is different for a mode: the addresses, the
+extra pods, the namespaces whose policies support it, and the namespaces that do not exist there. The next paragraph is the behaviour of aws-vpc-cni.
 
 Connections through a Service. The VPC CNI network policy agent matches an egress rule against the address the pod connects to,
 before kube-proxy turns a Service address into a pod address, while an ingress rule is matched against the pod address of the
@@ -35,8 +40,17 @@ endpoints of a Service, an operator, replication between pods, a headless Servic
 that is expected to be denied and names no "via" must be denied both ways. Destinations that are not pods (the API server
 Service, the nodes, the internet) are addresses and need no "via".
 
+GKE Dataplane V2 (docs/adr/0032-network-policies-on-dataplane-v2.md). A Service address is translated before the policy is
+evaluated, so both sides of a flow "via: service" are matched against the pods. An ipBlock never matches a pod or a Service address,
+whatever its range. It matches other addresses: the control plane, a load balancer, the internet. A node (an endpoint of the
+matrix with "kind: node", which stands for every host-network destination) is the unclear case: the GKE documentation says that no
+peer identifies it, and a running cluster has been reported to let an ipBlock through to every node as soon as the range holds one
+of them, without regard to "except". The evaluation takes the unfavourable reading each time: a flow that must be allowed cannot
+rely on an ipBlock to reach a node, and a flow that must be denied fails if an ipBlock holds the node's address. Only a rule
+without a peer is sure to reach a node.
+
 Usage:
-  network-policy-flows.py [--profile NAME] [--quiet] MATRIX NAMESPACE:FILE...
+  network-policy-flows.py [--dataplane aws-vpc-cni|gke-dataplane-v2] [--profile NAME] [--quiet] MATRIX NAMESPACE:FILE...
 
 Each NAMESPACE:FILE is a rendered multi-document YAML file; documents that name no namespace get NAMESPACE. The matrix is
 described in scripts/tests/fixtures/network-policies/README.md.
@@ -52,6 +66,10 @@ yaml.SafeLoader.add_constructor("tag:yaml.org,2002:value", lambda loader, node: 
 
 WORKLOADS = ("Deployment", "Rollout", "StatefulSet", "DaemonSet", "Job")
 METADATA_NAME = "kubernetes.io/metadata.name"
+AWS_VPC_CNI = "aws-vpc-cni"
+GKE_DATAPLANE_V2 = "gke-dataplane-v2"
+DATAPLANES = (AWS_VPC_CNI, GKE_DATAPLANE_V2)
+KINDS = ("address", "service", "node")
 
 
 class ModelError(Exception):
@@ -59,15 +77,20 @@ class ModelError(Exception):
 
 
 class Endpoint:
-    """Something that traffic starts at or ends at: a pod or an address."""
+    """Something that traffic starts at or ends at: a pod or an address.
 
-    def __init__(self, key, namespace, labels, ip, is_pod, source):
+    kind says what an address that is not a pod belongs to: "address" (anything outside the cluster), "service" (a ClusterIP) or
+    "node" (a node, or a pod on the host network). Only gke-dataplane-v2 tells them apart.
+    """
+
+    def __init__(self, key, namespace, labels, ip, is_pod, source, kind="address"):
         self.key = key
         self.namespace = namespace
         self.labels = labels
         self.ip = ipaddress.ip_address(ip)
         self.is_pod = is_pod
         self.source = source
+        self.kind = "pod" if is_pod else kind
 
 
 # --- selectors and peers ---
@@ -108,11 +131,22 @@ def ip_in_block(ip, block):
     return True
 
 
-def peer_matches(peer, policy_namespace, other, namespaces):
+def block_matches_on_dataplane_v2(block, other, node_blocks):
+    """ipBlock on GKE Dataplane V2. node_blocks says whether a range that holds a node's address reaches the nodes (see the top)."""
+    if other.kind in ("pod", "service"):
+        return False
+    if other.kind == "node":
+        return node_blocks and ip_in_block(other.ip, {"cidr": block["cidr"]})
+    return ip_in_block(other.ip, block)
+
+
+def peer_matches(peer, policy_namespace, other, namespaces, dataplane=AWS_VPC_CNI, node_blocks=False):
     """True if this NetworkPolicyPeer matches the other endpoint of the flow."""
     if not peer:
         raise ModelError("a policy has an empty peer")
     if "ipBlock" in peer:
+        if dataplane == GKE_DATAPLANE_V2:
+            return block_matches_on_dataplane_v2(peer["ipBlock"], other, node_blocks)
         return ip_in_block(other.ip, peer["ipBlock"])
     if not other.is_pod:
         return False
@@ -154,7 +188,8 @@ def policy_types(spec):
 
 
 class Model:
-    def __init__(self):
+    def __init__(self, dataplane=AWS_VPC_CNI):
+        self.dataplane = dataplane
         self.namespaces = {}
         self.endpoints = {}
         self.policies = []
@@ -170,7 +205,7 @@ class Model:
             and labels_match((p.get("spec") or {}).get("podSelector"), pod.labels)
         ]
 
-    def decide(self, pod, direction, other, port, protocol):
+    def decide(self, pod, direction, other, port, protocol, node_blocks=False):
         """(isolated, allowing policy names) for the traffic of this pod in this direction."""
         selecting = self.policies_for(pod, direction)
         if not selecting:
@@ -183,24 +218,28 @@ class Model:
                 if not port_matches(rule.get("ports"), port, protocol):
                     continue
                 peers = rule.get(peer_key)
-                if not peers or any(peer_matches(p, pod.namespace, other, self.namespaces) for p in peers):
+                if not peers or any(
+                    peer_matches(p, pod.namespace, other, self.namespaces, self.dataplane, node_blocks) for p in peers
+                ):
                     allowing.append(policy["metadata"]["name"])
                     break
         return True, allowing
 
-    def evaluate(self, source, destination, port, protocol="TCP", via="pod"):
+    def evaluate(self, source, destination, port, protocol="TCP", via="pod", node_blocks=False):
         """Evaluate one flow. Returns (allowed, details) where details names what each side decided.
 
-        via "service": the egress of the source is matched against the ClusterIP of the destination, the ingress of the
-        destination against the source pod. via "pod": both sides against the pod addresses.
+        via "service": with aws-vpc-cni the egress of the source is matched against the ClusterIP of the destination and the
+        ingress of the destination against the source pod; with gke-dataplane-v2 it is the same as via "pod". via "pod": both sides
+        against the pod addresses. node_blocks matters for gke-dataplane-v2 only: true counts an ipBlock that holds a node's address
+        as a way to the nodes.
         """
         details = []
         allowed = True
         if source.is_pod:
             target = destination
-            if via == "service" and destination.is_pod:
+            if via == "service" and destination.is_pod and self.dataplane == AWS_VPC_CNI:
                 target = Endpoint(destination.key, None, {}, self.cluster_ips[destination.key], False, "")
-            isolated, by = self.decide(source, "Egress", target, port, protocol)
+            isolated, by = self.decide(source, "Egress", target, port, protocol, node_blocks)
             ok = (not isolated) or bool(by)
             allowed = allowed and ok
             if not isolated:
@@ -210,7 +249,7 @@ class Model:
             else:
                 details.append(("egress of {}".format(source.key), "blocked: no rule of the policies that isolate it allows it", ok))
         if destination.is_pod:
-            isolated, by = self.decide(destination, "Ingress", source, port, protocol)
+            isolated, by = self.decide(destination, "Ingress", source, port, protocol, node_blocks)
             ok = (not isolated) or bool(by)
             allowed = allowed and ok
             if not isolated:
@@ -246,10 +285,32 @@ def load_manifests(entries):
     return docs
 
 
-def build_model(docs, matrix):
+def matrix_for(matrix, dataplane):
+    """The matrix as it applies to one dataplane: its own rows, and the changes listed for it under "dataplanes"."""
+    if dataplane not in DATAPLANES:
+        raise ModelError("unknown dataplane {}: use one of {}".format(dataplane, ", ".join(DATAPLANES)))
+    result = dict(matrix)
+    for row in matrix.get("flows") or []:
+        for name in row.get("dataplanes") or []:
+            if name not in DATAPLANES:
+                raise ModelError("a flow names the unknown dataplane {}".format(name))
+    result["flows"] = [r for r in matrix.get("flows") or [] if dataplane in (r.get("dataplanes") or DATAPLANES)]
+    changes = (matrix.get("dataplanes") or {}).get(dataplane) or {}
+    for key in ("endpoints", "names"):
+        result[key] = {**(matrix.get(key) or {}), **(changes.get(key) or {})}
+    result["pods"] = list(matrix.get("pods") or []) + list(changes.get("pods") or [])
+    if "enforced" in changes:
+        # Only these namespaces have policies for the dataplane, so only the flows that touch them say anything.
+        result["enforced"] = changes["enforced"]
+        result["onlyEnforced"] = True
+    result["absent"] = list(changes.get("absent") or [])
+    return result
+
+
+def build_model(docs, matrix, dataplane=AWS_VPC_CNI):
     """Build the model from rendered documents and the matrix. Returns (model, problems)."""
     problems = []
-    model = Model()
+    model = Model(dataplane)
     cidr = ipaddress.ip_network(matrix["vpcCidr"])
     addresses = iter(cidr.hosts())
     reserved = {ipaddress.ip_address(e["ip"]) for e in (matrix.get("endpoints") or {}).values()}
@@ -302,7 +363,10 @@ def build_model(docs, matrix):
             model.namespaces[namespace] = {METADATA_NAME: namespace}
         model.endpoints[key] = Endpoint(key, namespace, labels, next_ip(), True, source)
     for name, entry in (matrix.get("endpoints") or {}).items():
-        model.endpoints[name] = Endpoint(name, None, {}, entry["ip"], False, entry.get("source", ""))
+        kind = entry.get("kind", "address")
+        if kind not in KINDS:
+            raise ModelError("the endpoint {} has the unknown kind {}".format(name, kind))
+        model.endpoints[name] = Endpoint(name, None, {}, entry["ip"], False, entry.get("source", ""), kind)
     service_hosts = iter(ipaddress.ip_network(matrix["serviceCidr"]).hosts())
     for key in sorted(k for k, e in model.endpoints.items() if e.is_pod):
         for candidate in service_hosts:
@@ -321,9 +385,16 @@ def resolve(model, matrix, name):
     return model.endpoints[key]
 
 
+def touches(matrix, which, *names):
+    """True if one of these names of the matrix is a pod of a namespace listed under this key ("enforced" or "absent")."""
+    keys = [(matrix.get("names") or {}).get(name, name) for name in names]
+    return any("/" in key and key.partition("/")[0] in (matrix.get(which) or []) for key in keys)
+
+
 def expand_flows(matrix, profile):
     """Expand the rows of the matrix into single flows: (source, destination, port, protocol, expect, via, note)."""
     flows = []
+    only_enforced = matrix.get("onlyEnforced", False)
     for row in matrix.get("flows") or []:
         if profile not in (row.get("profiles") or ["data"]):
             continue
@@ -334,6 +405,10 @@ def expand_flows(matrix, profile):
         via = via if isinstance(via, list) or via is None else [via]
         for source in sources:
             for destination in destinations:
+                if only_enforced and not touches(matrix, "enforced", source, destination):
+                    continue
+                if touches(matrix, "absent", source, destination):
+                    continue
                 for port in ports:
                     flows.append((source, destination, int(port), row.get("protocol", "TCP"), row["expect"], via, row.get("note", "")))
     return flows
@@ -359,7 +434,10 @@ def check_flows(model, matrix, profile):
         for mode in modes:
             if mode not in ("service", "pod", "address"):
                 raise ModelError("via is service or pod, not {}".format(mode))
-            allowed, details = model.evaluate(source, destination, port, protocol, "service" if mode == "service" else "pod")
+            # An expected deny must hold even if an ipBlock does reach the nodes, an expected allow even if it does not.
+            allowed, details = model.evaluate(
+                source, destination, port, protocol, "service" if mode == "service" else "pod", node_blocks=expect == "deny"
+            )
             if expect == "allow":
                 allowed_count += 1
             else:
@@ -395,9 +473,10 @@ def check_isolation(model, matrix):
     return problems
 
 
-def run(matrix, docs, profile):
+def run(matrix, docs, profile, dataplane=AWS_VPC_CNI):
     """Returns (problems, allowed count, denied count)."""
-    model, problems = build_model(docs, matrix)
+    matrix = matrix_for(matrix, dataplane)
+    model, problems = build_model(docs, matrix, dataplane)
     flow_problems, allowed_count, denied_count = check_flows(model, matrix, profile)
     return problems + check_isolation(model, matrix) + flow_problems, allowed_count, denied_count
 
@@ -405,11 +484,14 @@ def run(matrix, docs, profile):
 def main(argv):
     args = argv[1:]
     profile = "data"
+    dataplane = AWS_VPC_CNI
     quiet = False
     while args and args[0].startswith("--"):
         option = args.pop(0)
-        if option == "--profile":
+        if option == "--profile" and args:
             profile = args.pop(0)
+        elif option == "--dataplane" and args:
+            dataplane = args.pop(0)
         elif option == "--quiet":
             quiet = True
         else:
@@ -425,7 +507,7 @@ def main(argv):
         namespace, _, path = item.partition(":")
         entries.append((namespace, path))
     try:
-        problems, allowed_count, denied_count = run(matrix, load_manifests(entries), profile)
+        problems, allowed_count, denied_count = run(matrix, load_manifests(entries), profile, dataplane)
     except ModelError as error:
         print("    FAIL {}".format(error))
         return 1
@@ -433,8 +515,12 @@ def main(argv):
         print("    FAIL " + problem)
     if not quiet:
         print(
-            "    profile {}: {} flows evaluated, {} expected allowed and {} expected denied".format(
-                profile, allowed_count + denied_count, allowed_count, denied_count
+            "    {}profile {}: {} flows evaluated, {} expected allowed and {} expected denied".format(
+                "" if dataplane == AWS_VPC_CNI else dataplane + ", ",
+                profile,
+                allowed_count + denied_count,
+                allowed_count,
+                denied_count,
             )
         )
     return 1 if problems else 0

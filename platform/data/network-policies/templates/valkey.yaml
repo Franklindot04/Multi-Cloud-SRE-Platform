@@ -47,9 +47,11 @@ spec:
         - podSelector:
             matchLabels:
               {{- toYaml .Values.pods.valkey | nindent 14 }}
+        {{- if not (include "np.gke" .) }}
         # A replica may reach its primary through the Service.
         - ipBlock:
             cidr: {{ include "np.serviceCidr" . }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 6379

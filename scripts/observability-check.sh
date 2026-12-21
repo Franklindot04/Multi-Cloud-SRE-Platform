@@ -230,7 +230,10 @@ else
   render observability-secrets "$root/secrets" > "$work/secrets.yaml" || status=1
   render otel-collector "$root/otel-collector" > "$work/collector.yaml" || status=1
   render observability-monitors "$root/monitors" > "$work/monitors.yaml" || status=1
-  render observability-network-policies "$root/network-policies" -f "$root/network-policies/ci/aws-params.yaml" > "$work/network-policies.yaml" || status=1
+  for cloud in aws gcp; do
+    render observability-network-policies "$root/network-policies" -f "$root/network-policies/values-$cloud.yaml" \
+      -f "$root/network-policies/ci/$cloud-params.yaml" > "$work/network-policies-$cloud.yaml" || status=1
+  done
   render kube-prometheus-stack "$stack" -f "$stack/values.yaml" -f "$stack/values-remediation-true.yaml" --include-crds > "$work/stack-remediation.yaml" || status=1
   render kube-prometheus-stack "$stack" -f "$stack/values.yaml" -f "$stack/values-remediation-false.yaml" --include-crds > "$work/stack-remediation-false.yaml" || status=1
   render remediation "$root/remediation" -f "$root/remediation/values.yaml" -f "$root/remediation/ci/aws-params.yaml" > "$work/remediation.yaml" || status=1
@@ -291,9 +294,11 @@ for f in yaml.safe_load(open(sys.argv[1]))["spec"]["template"]["spec"]["source"]
   contract scaling-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/alerts.md
   contract delivery-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/progressive-delivery.md
   contract platform-rules "observability-monitors" "$work/monitors.yaml" docs/runbooks/alerts.md
-  contract project-fit "observability-network-policies" "$work/network-policies.yaml" "$project" "$namespace"
-  contract network-policies "observability-network-policies" "$work/network-policies.yaml"
-  contract hooks "observability-network-policies" "$work/network-policies.yaml"
+  for cloud in aws gcp; do
+    contract project-fit "observability-network-policies [$cloud]" "$work/network-policies-$cloud.yaml" "$project" "$namespace"
+    contract network-policies "observability-network-policies [$cloud]" "$work/network-policies-$cloud.yaml" "$cloud"
+    contract hooks "observability-network-policies [$cloud]" "$work/network-policies-$cloud.yaml"
+  done
   contract slo-rules "observability-monitors" "$work/monitors.yaml" apps/gateway apps/notifier apps/orders
 
   render loki "$root/loki" -f "$root/loki/values.yaml" > "$work/loki.yaml" || status=1

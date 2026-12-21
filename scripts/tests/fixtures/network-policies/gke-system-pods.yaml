@@ -1,0 +1,31 @@
+---
+# The pods of kube-system that GKE runs and the policies name on Dataplane V2. No chart of ours renders them, so this file stands in
+# for them when scripts/network-policies-check.sh looks for every label a policy uses. The labels are the documented ones; the sources
+# are in docs/adr/0032-network-policies-on-dataplane-v2.md. The matching pods of the matrix are in flows.yaml.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-local-dns
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      k8s-app: node-local-dns
+  template:
+    metadata:
+      labels:
+        k8s-app: node-local-dns
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: konnectivity-agent
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      k8s-app: konnectivity-agent
+  template:
+    metadata:
+      labels:
+        k8s-app: konnectivity-agent

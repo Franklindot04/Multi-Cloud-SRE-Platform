@@ -1,4 +1,5 @@
 {{- if .Values.enabled }}
+{{- $gke := include "np.gke" . }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -186,21 +187,35 @@ metadata:
   namespace: {{ .Values.namespace }}
   annotations:
     argocd.argoproj.io/sync-wave: "-2"
+    {{- if $gke }}
+    # Read by scripts/chart-contract-check.py: the one policy that may have a rule without a peer, and only on this port.
+    platform.example/any-destination: "the kubelets are on the nodes, and no peer of a NetworkPolicy identifies a node on Dataplane V2"
+    {{- end }}
 spec:
+  {{- if $gke }}
+  # The kubelet and cAdvisor metrics are served on every node's address. No peer field is documented to match a node, so the
+  # rule has a port and no peer, which means every destination.
+  {{- else }}
   # The kubelet and cAdvisor metrics are served on every node's address, which is in the VPC range. Prometheus connects to
   # the address directly, not through a Service.
+  {{- end }}
   podSelector:
     matchLabels:
       {{- toYaml .Values.pods.prometheus | nindent 6 }}
   policyTypes:
     - Egress
   egress:
+    {{- if $gke }}
+    - ports:
+    {{- else }}
     - to:
         - ipBlock:
             cidr: {{ include "np.vpcCidr" . }}
       ports:
+    {{- end }}
         - protocol: TCP
           port: {{ .Values.kubeletPort }}
+{{- if not $gke }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -225,6 +240,7 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
