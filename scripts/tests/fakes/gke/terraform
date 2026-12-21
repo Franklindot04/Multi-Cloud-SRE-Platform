@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# A fake terraform for the GKE tests in scripts/test-scripts.sh. `output -raw NAME` prints the file outputs/NAME in $FAKE_STATE and
+# `output -json` prints aws-outputs.json; both are logged to $FAKE_STATE/terraform.log. A missing output fails the way the real command
+# does when the state cannot be read: with a message that names the bucket, and so the project. Any other call exits 99.
+set -eu
+
+[ "$*" != "fake-identity" ] || { echo "FAKE_TERRAFORM=1"; exit 0; }
+state="${FAKE_STATE:?FAKE_STATE is not set}"
+echo "$*" >> "$state/terraform.log"
+
+case "$*" in
+  "-chdir=infra/terraform/environments/gcp output -raw "*)
+    file="$state/outputs/$4"
+    if [ ! -e "$file" ]; then
+      echo "Error: Failed to load state: bucket $(cat "$state/project")-tfstate: access denied for operator@example.com" >&2
+      exit 1
+    fi
+    cat "$file"
+    ;;
+  "-chdir=infra/terraform/environments/aws output -json") cat "$state/aws-outputs.json" ;;
+  *)
+    echo "fake terraform: unexpected call: $*" >&2
+    exit 99
+    ;;
+esac

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# A fake helm for the GKE tests in scripts/test-scripts.sh: it accepts the three calls scripts/bootstrap-argocd.sh makes, logs them to
+# $FAKE_STATE/helm.log and exits 99 for anything else.
+set -eu
+
+[ "$*" != "fake-identity" ] || { echo "FAKE_HELM=1"; exit 0; }
+state="${FAKE_STATE:?FAKE_STATE is not set}"
+echo "$*" >> "$state/helm.log"
+
+case "$*" in
+  "repo add argo "* | "dependency build platform/argocd/install" | "upgrade --install argocd platform/argocd/install "*) ;;
+  *)
+    echo "fake helm: unexpected call: $*" >&2
+    exit 99
+    ;;
+esac

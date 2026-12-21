@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# A fake gcloud for the GKE tests in scripts/test-scripts.sh. Every call is appended to $FAKE_STATE/gcloud.log. It is as talkative as the
+# real one: its messages carry the project ID, the account and the address, so a script that lets them through fails its test.
+#   project          the project the cluster is in
+#   active-project   what `config get-value project` prints (missing: no project is set)
+#   endpoint         the address of the control plane
+#   gcloud-fails     the container commands fail
+#   no-context       get-credentials succeeds and writes no context
+# get-credentials adds a line to $FAKE_STATE/contexts, in the format of the fake kubectl. Any other call exits 99.
+set -eu
+
+[ "$*" != "fake-identity" ] || { echo "FAKE_GCLOUD=1"; exit 0; }
+state="${FAKE_STATE:?FAKE_STATE is not set}"
+echo "$*" >> "$state/gcloud.log"
+project="$(cat "$state/project")"
+
+fail_if_asked() {
+  if [ -e "$state/gcloud-fails" ]; then
+    echo "ERROR: (gcloud.container.clusters) ResponseError: code=403, operator@example.com is missing permission on projects/$project" >&2
+    exit 1
+  fi
+}
+
+case "$*" in
+  "config get-value project")
+    echo "Your active configuration is: [$project]" >&2
+    if [ -e "$state/active-project" ]; then cat "$state/active-project"; else echo "(unset)" >&2; fi
+    ;;
+  "container clusters describe multi-cloud-sre-dev --location europe-north1-a --format value(endpoint)")
+    fail_if_asked
+    cat "$state/endpoint"
+    ;;
+  "container clusters get-credentials multi-cloud-sre-dev --location europe-north1-a")
+    fail_if_asked
+    # The project comes from the environment; the real command fails without one.
+    [ "${CLOUDSDK_CORE_PROJECT:-}" = "$project" ] || { echo "ERROR: wrong project ${CLOUDSDK_CORE_PROJECT:-none}" >&2; exit 1; }
+    long="gke_${project}_europe-north1-a_multi-cloud-sre-dev"
+    echo "Fetching cluster endpoint and auth data for $project."
+    if [ ! -e "$state/no-context" ]; then
+      grep -v "^$long " "$state/contexts" > "$state/contexts.new" || true
+      echo "$long $long https://$(cat "$state/endpoint")" >> "$state/contexts.new"
+      mv "$state/contexts.new" "$state/contexts"
+    fi
+    echo "kubeconfig entry generated for $long." >&2
+    ;;
+  *)
+    echo "fake gcloud: unexpected call: $*" >&2
+    exit 99
+    ;;
+esac

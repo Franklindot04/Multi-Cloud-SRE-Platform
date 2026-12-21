@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-10-26
+- Updated: 2026-12-21, for the GCP stage Argo CD runs on the GKE cluster as its own hub ([ADR-0031](0031-argocd-hub-on-gke.md)); the rest of this record stands
 
 ## Context
 
