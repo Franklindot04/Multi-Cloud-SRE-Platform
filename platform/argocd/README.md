@@ -1,6 +1,6 @@
 # Argo CD
 
-The GitOps hub. One Argo CD instance runs on the EKS cluster, deploys the cluster add-ons from [`platform/addons`](../addons) to every registered cluster, and manages its own upgrades. Design rationale is in [ADR-0012](../../docs/adr/0012-argocd-hub-and-gitops-structure.md); step-by-step instructions are in the [Argo CD runbook](../../docs/runbooks/argocd.md).
+The GitOps hub. One Argo CD instance runs on the EKS cluster, deploys the cluster add-ons from [`platform/addons`](../addons) to every registered cluster, and manages its own upgrades. In the GCP stage the GKE cluster runs its own Argo CD from the same definitions, installed with `scripts/bootstrap-argocd.sh --cloud gcp` ([ADR-0031](../../docs/adr/0031-argocd-hub-on-gke.md)). Design rationale is in [ADR-0012](../../docs/adr/0012-argocd-hub-and-gitops-structure.md); step-by-step instructions are in the [Argo CD runbook](../../docs/runbooks/argocd.md).
 
 ## Pinned version
 
@@ -47,7 +47,7 @@ platform/argocd/
 
 ## How clusters are described
 
-A cluster is a Secret in the `argocd` namespace. Its **labels** choose which add-ons it gets, and its **annotations** carry the identifiers that the ApplicationSets turn into Helm parameters, so account IDs, VPC IDs, role ARNs and project IDs are never committed to Git. `scripts/bootstrap-argocd.sh` creates the secret for the EKS hub from Terraform outputs; a GKE cluster is registered the same way later.
+A cluster is a Secret in the `argocd` namespace. Its **labels** choose which add-ons it gets, and its **annotations** carry the identifiers that the ApplicationSets turn into Helm parameters, so account IDs, VPC IDs, role ARNs and project IDs are never committed to Git. `scripts/bootstrap-argocd.sh` creates the secret from Terraform outputs, for the EKS hub by default and for a GKE cluster with `--cloud gcp`.
 
 | Label | Values | Meaning |
 | --- | --- | --- |
@@ -73,15 +73,16 @@ A cluster is a Secret in the `argocd` namespace. Its **labels** choose which add
 | `vpc-id` | load balancer controller VPC |
 | `vpc-cidr` | address range of the VPC, for the network policies of the `observability` namespace (the kubelets and the API server endpoints Prometheus scrapes) |
 | `service-cidr` | address range of the cluster's Services, for the network policies of all three namespaces (the VPC CNI matches egress against Service addresses) |
+| `control-plane-cidr` | private address range of the GKE control plane, which is outside the VPC (Terraform output `master_ipv4_cidr`), for the network policy rules to the API server (GCP; no chart reads it yet) |
 | `lbc-role-arn`, `external-dns-role-arn`, `cert-manager-role-arn`, `external-secrets-role-arn` | IRSA role annotations on the service accounts (AWS) |
 | `secrets-prefix` | Parameter Store path of the secrets, `/<prefix>/<environment>` (Terraform output `secrets_parameter_prefix`), recorded on the ClusterSecretStore |
-| `external-dns-sa-email`, `cert-manager-sa-email` | Workload Identity annotations (GCP) |
-| `project-id` | external-dns and Cloud DNS issuer project (GCP) |
+| `external-dns-sa-email`, `cert-manager-sa-email` | Workload Identity annotations (GCP); left empty by the bootstrap script |
+| `project-id` | external-dns and Cloud DNS issuer project (GCP); left empty by the bootstrap script, which does not write the project ID and refuses the DNS flags with `--cloud gcp` |
 | `hosted-zone-id` | Route 53 DNS-01 issuer |
 | `dns-domain` | external-dns domain filter |
 | `acme-email` | ACME account email for the DNS-01 issuers |
 
-Only the EKS cluster exists today. Adding GKE means creating a second cluster secret with `cloud=gcp`; no file in this directory changes. The ApplicationSets use the cluster generator with a label selector, so a new matching cluster gets its applications automatically.
+`scripts/test-scripts.sh` checks which cloud each ApplicationSet selects, so a new one has to be added to its table. The ApplicationSets use the cluster generator with a label selector, so a new matching cluster gets its applications automatically.
 
 ## Sync order and CRD ordering
 

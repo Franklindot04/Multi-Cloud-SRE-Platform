@@ -2,6 +2,8 @@
 
 Installs the Argo CD hub on the EKS cluster, registers the cluster, and lets Argo CD deploy the baseline add-ons from Git. Covers verification, registering GKE later, upgrades and teardown.
 
+In the GCP stage the same script installs Argo CD on the GKE cluster as its own hub, with `--cloud gcp` ([ADR-0031](../adr/0031-argocd-hub-on-gke.md)). The prerequisites, commands and differences are in the [GCP GKE runbook](gcp-gke.md#bootstrap-argo-cd); the commands on this page that call `aws` are for EKS.
+
 ## Prerequisites
 
 - The EKS cluster and network applied ([AWS network](aws-network.md) and [EKS](aws-eks.md) runbooks), with the `aws-eks` and `aws-network` outputs available.
@@ -37,6 +39,8 @@ Installs the Argo CD hub on the EKS cluster, registers the cluster, and lets Arg
    ```
 
    The script reads the Terraform outputs, confirms that the context points at the EKS cluster and that your AWS credentials belong to the same account, asks for confirmation, installs the pinned Argo CD chart, waits for it, writes the cluster Secret (labels and annotations only, including the VPC address range and the Service address range that the network policies need; Terraform must have been applied first, so that the outputs `vpc_cidr_block` and `service_cidr_block` exist, and the script is run again on an existing cluster to add them), and applies the AppProjects and the root Application. It prints the access instructions at the end and never prints the password.
+
+   `--cloud aws|gcp` says which cloud the cluster runs in. The default is `aws`, so the commands above need no flag. With `gcp` the script reads the GCP stack, checks the target with `gcloud`, needs no AWS CLI, and labels the cluster `platform.example/cloud: gcp`; it refuses `--enable-external-secrets`, `--enable-external-dns`, `--enable-dns01` and `--hosted-zone-id`, and warns about the namespaces that have no default-deny network policy there yet.
 
    Optional flags: `--enable-policy` (Kyverno and the admission policies, in Audit; see the [Kyverno runbook](kyverno.md)), `--enable-external-secrets` (the External Secrets Operator and the store, with the passwords in Parameter Store; needs `scripts/seed-secrets.sh` and the Terraform outputs `external_secrets_role_arn` and `secrets_parameter_prefix`; see the [secrets runbook](secrets.md)), `--enable-progressive-delivery` (the Argo Rollouts controller and, with `--enable-apps --apps-profile data`, the canary of the gateway; see the [progressive delivery runbook](progressive-delivery.md)), `--enable-data` (the data layer, see the [data layer runbook](data-layer.md)), `--enable-observability` (Prometheus, Grafana and an OpenTelemetry Collector in the `observability` namespace, no volumes and no ingress; see [`platform/observability`](../../platform/observability/README.md)), `--enable-remediation` (the read-only remediation service and its Alertmanager route; needs `--enable-observability` and warns until a release pins its image digest; see the [remediation runbook](remediation.md)), `--enable-apps` with `--apps-profile memory|data` (the sample services; needs published images, see the [service deployment runbook](service-deployment.md)), `--enable-external-dns --dns-domain example.com` and `--enable-dns01 --acme-email you@example.com` once a domain exists and the DNS roles are applied (see [global DNS](global-dns.md)).
 
@@ -122,7 +126,9 @@ aws elbv2 describe-target-groups --region <REGION> --query 'TargetGroups[].Targe
 
 ## Register GKE later
 
-No file in the repository changes. Create a cluster Secret for the GKE cluster with the labels `platform.example/managed=true` and `platform.example/cloud=gcp`, and these annotations (prefix `platform.example/`) taken from the GCP stack outputs and your configuration: `cluster-name`, `project-id`, `cert-manager-sa-email`, and for the optional add-ons `external-dns-sa-email`, `dns-domain` and `acme-email`. Set the label `platform.example/external-dns=true` to deploy external-dns there.
+This is for one hub that manages both clouds, which the cross-cloud stage may return to. **Do not register a GKE cluster that runs its own Argo CD** (`--cloud gcp`): two controllers would sync and prune the same objects. Remove Argo CD from it first ([ADR-0031](../adr/0031-argocd-hub-on-gke.md)).
+
+No file in the repository changes. Create a cluster Secret for the GKE cluster with the labels `platform.example/managed=true` and `platform.example/cloud=gcp`, and these annotations (prefix `platform.example/`) taken from the GCP stack outputs and your configuration: `cluster-name`, `project-id`, `cert-manager-sa-email`, the address ranges `vpc-cidr` (output `vpc_cidr`), `service-cidr` (`services_cidr`) and `control-plane-cidr` (`master_ipv4_cidr`), and for the optional add-ons `external-dns-sa-email`, `dns-domain` and `acme-email`. Set the label `platform.example/external-dns=true` to deploy external-dns there.
 
 With the Argo CD CLI (logged in through the port-forward), adding a cluster creates the Secret with credentials and metadata together:
 
@@ -130,7 +136,9 @@ With the Argo CD CLI (logged in through the port-forward), adding a cluster crea
 argocd cluster add <GKE_CONTEXT> --name gke-dev \
   --label platform.example/managed=true --label platform.example/cloud=gcp \
   --annotation platform.example/cluster-name=<NAME> --annotation platform.example/project-id=<PROJECT_ID> \
-  --annotation platform.example/cert-manager-sa-email=<EMAIL>
+  --annotation platform.example/cert-manager-sa-email=<EMAIL> \
+  --annotation platform.example/vpc-cidr=<VPC_CIDR> --annotation platform.example/service-cidr=<SERVICES_CIDR> \
+  --annotation platform.example/control-plane-cidr=<MASTER_IPV4_CIDR>
 ```
 
 `argocd cluster add` creates a service account and a long-lived token in the target cluster and stores it in the hub. Treat that credential as sensitive; replacing it with short-lived exec-based authentication is a later hardening step. The GKE control plane endpoint must also be reachable from the hub: add the hub's egress address (the EKS NAT gateway IP) to `master_authorized_cidrs` for the GKE cluster. The ApplicationSets then create the GKE applications automatically (cert-manager, issuers, and external-dns if labelled). The load balancer controller and metrics-server are EKS-only and are not created there.
@@ -216,7 +224,7 @@ Delete everything that makes AWS create load balancers **while the load balancer
 
 - **Application `OutOfSync` with a CRD error:** the CRD may not exist yet; the issuers chart waits for cert-manager, and retries with backoff clear the rest. Check `kubectl -n argocd describe application <name>`.
 - **`cert-manager-issuers` stuck in PreSync:** the wait Job could not find cert-manager's CRDs or webhook. Check `kubectl -n cert-manager get jobs,pods` and that the `cert-manager` Application is Healthy.
-- **No Applications appear:** the cluster Secret is missing labels. Check `kubectl -n argocd get secret cluster-in-cluster --show-labels` for `platform.example/managed=true` and `platform.example/cloud=aws`.
+- **No Applications appear:** the cluster Secret is missing labels. Check `kubectl -n argocd get secret cluster-in-cluster --show-labels` for `platform.example/managed=true` and `platform.example/cloud=aws` (`gcp` on GKE).
 - **Load balancer controller crash-loops:** the `cluster-name`, `region`, `vpc-id` or `lbc-role-arn` annotation is empty; re-run the bootstrap script after fixing the Terraform outputs.
 - **`ComparisonError` pulling the repository:** the definitions are not on `main`, or the repository URL is wrong. The repository is public, so no credentials are involved.
 - **The `argocd` namespace stays `Terminating`:** `kubectl get namespace argocd -o jsonpath='{.status.conditions}'` shows `NamespaceFinalizersRemaining` with a message that names `resources-finalizer.argocd.argoproj.io` on `appprojects`. Cause: Argo CD removed itself, so nothing is left to clear that finalizer on the AppProjects. Fix: run `scripts/teardown-argocd.sh --context <CTX>` again, which removes that one finalizer once the controller is gone, or use the patch in the by-hand block of the [teardown](#teardown). Never use `--force`.

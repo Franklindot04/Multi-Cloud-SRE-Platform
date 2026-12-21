@@ -34,3 +34,4 @@ Significant decisions are recorded here using the [template](template.md). Recor
 | [0028](0028-progressive-delivery.md) | Progressive delivery with Argo Rollouts | Accepted |
 | [0029](0029-chaos-experiments.md) | Chaos experiments with native Kubernetes operations | Accepted |
 | [0030](0030-automated-remediation.md) | Automated remediation | Accepted |
+| [0031](0031-argocd-hub-on-gke.md) | Argo CD on GKE as its own hub for the GCP stage | Accepted |

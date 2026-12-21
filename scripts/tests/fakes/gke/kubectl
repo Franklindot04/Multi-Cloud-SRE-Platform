@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# A fake kubectl for the GKE tests in scripts/test-scripts.sh. Every call is appended to $FAKE_STATE/kubectl.log. The kubeconfig is the
+# file $FAKE_STATE/contexts, one context on each line: NAME CLUSTER-ENTRY SERVER. What is applied from standard input is kept in
+# $FAKE_STATE/applied.json. The marker rename-fails makes rename-context fail. Any other call exits 99.
+set -eu
+
+[ "$*" != "fake-identity" ] || { echo "FAKE_KUBECTL=1"; exit 0; }
+state="${FAKE_STATE:?FAKE_STATE is not set}"
+echo "$*" >> "$state/kubectl.log"
+contexts="$state/contexts"
+
+case "$*" in
+  "config get-contexts -o name") awk '{ print $1 }' "$contexts" ;;
+  "config view -o jsonpath={.contexts[?(@.name=="*")].context.cluster}")
+    name="${4#*\"}"
+    awk -v n="${name%%\"*}" '$1 == n { printf "%s", $2 }' "$contexts"
+    ;;
+  "config view --minify --context "*" -o jsonpath={.clusters[0].cluster.server}")
+    awk -v n="$5" '$1 == n { printf "%s", $3 }' "$contexts"
+    ;;
+  "config delete-context "*)
+    awk -v n="$3" '$1 != n' "$contexts" > "$contexts.new"
+    mv "$contexts.new" "$contexts"
+    echo "deleted context $3 from $contexts"
+    ;;
+  "config rename-context "*)
+    if [ -e "$state/rename-fails" ] || awk '{ print $1 }' "$contexts" | grep -Fxq -- "$4"; then
+      echo "error: cannot rename the context \"$3\"" >&2
+      exit 1
+    fi
+    awk -v old="$3" -v new="$4" '$1 == old { $1 = new } { print }' "$contexts" > "$contexts.new"
+    mv "$contexts.new" "$contexts"
+    echo "Context \"$3\" renamed to \"$4\"."
+    ;;
+  "--context "*" -n argocd rollout status "*) echo "successfully rolled out" ;;
+  "--context "*" apply -f -") cat > "$state/applied.json" ;;
+  "--context "*" apply -f platform/argocd/bootstrap") echo "applied" ;;
+  *)
+    echo "fake kubectl: unexpected call: $*" >&2
+    exit 99
+    ;;
+esac

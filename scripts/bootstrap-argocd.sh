@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap Argo CD on the EKS hub cluster.
+# Bootstrap Argo CD on the EKS hub cluster, or with --cloud gcp on the GKE cluster as its own hub (ADR-0031).
 #
 # Installs Argo CD from platform/argocd/install, records the cluster's identifiers as labels and
 # annotations on the in-cluster Argo CD cluster secret (so they never appear in Git), then applies
@@ -9,6 +9,11 @@
 #   cluster_name, region, account_id, vpc_id, vpc_cidr_block, service_cidr_block, aws_load_balancer_controller_role_arn
 # and, when present, external_dns_role_arn, cert_manager_role_arn, dns_zone_id, external_secrets_role_arn and
 # secrets_parameter_prefix (the last two are required by --enable-external-secrets).
+#
+# With --cloud gcp they come from infra/terraform/environments/gcp instead, each read by name:
+#   cluster_name, cluster_location, region, vpc_cidr, services_cidr, master_ipv4_cidr
+# and project_id, which is only compared with the active gcloud project. The project ID is never printed or stored in the cluster,
+# and neither is the output of a gcloud or terraform command that fails, because those messages name the project.
 #
 # Nothing is written to disk except a temporary Helm cache that is removed on exit, and no secret
 # value is printed. With --dry-run nothing is read from or changed in any cluster or cloud account.
@@ -22,10 +27,16 @@ Required:
   --context CONTEXT        kubectl context of the hub cluster (never defaults to the current one)
 
 Options:
+  --cloud aws|gcp          cloud the cluster runs in (default: aws). With gcp, Argo CD runs on the GKE cluster as its own hub:
+                           create the context with scripts/gke-credentials.sh first, and set the active gcloud project to
+                           the one of the Terraform stack. The aws CLI is not needed, and what is AWS-only is not deployed
+                           (the load balancer controller, metrics-server, which GKE has built in, and the External Secrets
+                           Operator). Refused with gcp: --enable-external-secrets, --enable-external-dns, --enable-dns01
+                           and --hosted-zone-id. See docs/runbooks/gcp-gke.md
   --dry-run                print what would be done and change nothing
   --yes                    do not ask for confirmation
   --terraform-dir DIR      Terraform root stack to read outputs from
-                           (default: infra/terraform/environments/aws)
+                           (default: infra/terraform/environments/aws, or .../gcp with --cloud gcp)
   --enable-external-dns    label the cluster so external-dns is deployed (needs --dns-domain and
                            the external_dns_role_arn Terraform output)
   --dns-domain DOMAIN      domain external-dns may manage, for example example.com
@@ -90,6 +101,7 @@ die() {
 }
 
 CONTEXT=""
+CLOUD="aws"
 DRY_RUN=0
 ASSUME_YES=0
 ENABLE_EXTERNAL_DNS=0
@@ -106,13 +118,18 @@ DATA_PROFILE="standard"
 DNS_DOMAIN=""
 ACME_EMAIL=""
 HOSTED_ZONE_ID=""
-TF_DIR="infra/terraform/environments/aws"
+TF_DIR=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --context)
       [ "$#" -ge 2 ] || die "--context needs a value"
       CONTEXT="$2"
+      shift 2
+      ;;
+    --cloud)
+      [ "$#" -ge 2 ] || die "--cloud needs a value"
+      CLOUD="$2"
       shift 2
       ;;
     --dry-run)
@@ -205,6 +222,26 @@ done
   die "--context is required: this script never uses the current kubectl context implicitly"
 }
 
+case "$CLOUD" in
+  aws | gcp) ;;
+  *) die "--cloud must be aws or gcp, got '$CLOUD'" ;;
+esac
+[ -n "$TF_DIR" ] || TF_DIR="infra/terraform/environments/$CLOUD"
+
+if [ "$CLOUD" = "gcp" ]; then
+  # The name is not repeated here: gcloud builds it from the project ID.
+  case "$CONTEXT" in
+    gke_*) die "this context has the name gcloud gave it, which contains the project ID: run scripts/gke-credentials.sh and pass the context name it prints" ;;
+  esac
+  if [ "$ENABLE_EXTERNAL_SECRETS" -eq 1 ]; then
+    die "--enable-external-secrets is not available with --cloud gcp: it reads AWS Systems Manager Parameter Store. On GKE the passwords are generated in the cluster, which is the default and needs no flag"
+  fi
+  if [ "$ENABLE_EXTERNAL_DNS" -eq 1 ] || [ "$ENABLE_DNS01" -eq 1 ]; then
+    die "--enable-external-dns and --enable-dns01 are not available with --cloud gcp yet: both need the project ID on the cluster Secret, and this script does not write it there"
+  fi
+  [ -z "$HOSTED_ZONE_ID" ] || die "--hosted-zone-id is a Route 53 zone and is not available with --cloud gcp"
+fi
+
 # Run from the repository root so relative paths work wherever the script is called from.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -215,8 +252,10 @@ BOOTSTRAP_DIR="platform/argocd/bootstrap"
 
 # --- prerequisites ---
 
+cloud_cli="aws"
+[ "$CLOUD" = "aws" ] || cloud_cli="gcloud"
 missing=""
-for tool in kubectl helm aws jq terraform; do
+for tool in kubectl helm "$cloud_cli" jq terraform; do
   command -v "$tool" > /dev/null 2>&1 || missing="$missing $tool"
 done
 if [ -n "$missing" ]; then
@@ -258,6 +297,19 @@ if [ "$DRY_RUN" -eq 1 ]; then
   info "dry run: nothing will be read from or changed in any cluster, cloud account or Terraform state"
 fi
 
+# The policy charts of these namespaces select EKS clusters only for now. The services are not in the list: their chart carries its own
+# policies, on both clouds. The warning comes before the confirmation prompt, so it can still change the answer.
+if [ "$CLOUD" = "gcp" ]; then
+  open_namespaces=""
+  [ "$ENABLE_DATA" -eq 0 ] || open_namespaces="$open_namespaces, data"
+  [ "$ENABLE_OBSERVABILITY" -eq 0 ] || open_namespaces="$open_namespaces, observability"
+  [ "$ENABLE_POLICY" -eq 0 ] || open_namespaces="$open_namespaces, kyverno"
+  [ "$ENABLE_PROGRESSIVE_DELIVERY" -eq 0 ] || open_namespaces="$open_namespaces, argo-rollouts"
+  if [ -n "$open_namespaces" ]; then
+    warn "no default-deny network policy on this cluster yet in: ${open_namespaces#, } (their policy charts are for EKS only; any pod can reach the pods there)"
+  fi
+fi
+
 # Run a command, or only print it in dry-run mode.
 run() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -275,6 +327,9 @@ ACCOUNT_ID=""
 VPC_ID=""
 VPC_CIDR=""
 SERVICE_CIDR=""
+CLUSTER_LOCATION=""
+CONTROL_PLANE_CIDR=""
+PROJECT_ID=""
 LBC_ROLE_ARN=""
 EXTERNAL_DNS_ROLE_ARN=""
 CERT_MANAGER_ROLE_ARN=""
@@ -291,7 +346,35 @@ require_match() {
   printf '%s' "$2" | grep -Eq "$3" || die "Terraform output $1 has an unexpected format"
 }
 
-if [ "$DRY_RUN" -eq 1 ]; then
+gcp_output() {
+  # gcp_output NAME REGEX prints one output of the GCP stack. The outputs are read by name and not with -json, and neither the
+  # message of a failure nor an unexpected value is shown: both can contain the project ID.
+  local value
+  value="$(terraform -chdir="$TF_DIR" output -raw "$1" 2> /dev/null)" \
+    || die "could not read the Terraform output $1 (is the GCP stack initialised and applied, and are you signed in?)"
+  [[ "$value" =~ $2 ]] || die "Terraform output $1 is empty or has an unexpected format"
+  printf '%s' "$value"
+}
+
+if [ "$CLOUD" = "gcp" ] && [ "$DRY_RUN" -eq 1 ]; then
+  info "would read these outputs from $TF_DIR, each with: terraform -chdir=$TF_DIR output -raw NAME"
+  info "  cluster_name cluster_location region vpc_cidr services_cidr master_ipv4_cidr, and project_id (only to compare, never printed)"
+  CLUSTER_NAME="<cluster_name>"
+  REGION="<region>"
+  VPC_CIDR="<vpc_cidr>"
+  SERVICE_CIDR="<services_cidr>"
+  CONTROL_PLANE_CIDR="<master_ipv4_cidr>"
+elif [ "$CLOUD" = "gcp" ]; then
+  info "reading Terraform outputs from $TF_DIR"
+  cidr_re='^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$'
+  CLUSTER_NAME="$(gcp_output cluster_name '^[a-z][a-z0-9-]{1,22}[a-z0-9]$')"
+  CLUSTER_LOCATION="$(gcp_output cluster_location '^[a-z]+-[a-z]+[0-9]+(-[a-z])?$')"
+  REGION="$(gcp_output region '^[a-z]+-[a-z]+[0-9]+$')"
+  VPC_CIDR="$(gcp_output vpc_cidr "$cidr_re")"
+  SERVICE_CIDR="$(gcp_output services_cidr "$cidr_re")"
+  CONTROL_PLANE_CIDR="$(gcp_output master_ipv4_cidr "$cidr_re")"
+  PROJECT_ID="$(gcp_output project_id '^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$')"
+elif [ "$DRY_RUN" -eq 1 ]; then
   info "would read outputs from $TF_DIR with: terraform -chdir=$TF_DIR output -json"
   CLUSTER_NAME="<cluster_name>"
   REGION="<region>"
@@ -361,16 +444,41 @@ fi
 
 # --- confirm the target cluster ---
 
-if [ "$DRY_RUN" -eq 1 ]; then
-  info "would confirm that kubectl context '$CONTEXT' exists and points at the EKS cluster from Terraform,"
-  info "and that the AWS credentials belong to the account from Terraform"
-else
+# Both check_* functions stop the script unless the context points at the cluster from Terraform, in the right account or project.
+
+check_aws_target() {
   kubectl config get-contexts -o name | grep -Fxq -- "$CONTEXT" || die "kubectl context '$CONTEXT' does not exist"
   server="$(kubectl config view --minify --context "$CONTEXT" -o 'jsonpath={.clusters[0].cluster.server}')"
   eks_endpoint="$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" --query cluster.endpoint --output text)"
   [ "$server" = "$eks_endpoint" ] || die "context '$CONTEXT' points at $server, which is not the EKS cluster '$CLUSTER_NAME' ($eks_endpoint)"
   caller_account="$(aws sts get-caller-identity --query Account --output text)"
   [ "$caller_account" = "$ACCOUNT_ID" ] || die "AWS credentials are for a different account than the Terraform stack"
+}
+
+# No message here shows the project ID or an address of the control plane, and what gcloud says on failure is dropped, because it
+# names the project and the account.
+check_gcp_target() {
+  local contexts server active_project endpoint
+  contexts="$(kubectl config get-contexts -o name 2> /dev/null)" || die "could not read the kubeconfig"
+  grep -Fxq -- "$CONTEXT" <<< "$contexts" || die "kubectl context '$CONTEXT' does not exist (scripts/gke-credentials.sh creates it)"
+  active_project="$(gcloud config get-value project 2> /dev/null < /dev/null)" || active_project=""
+  [ "$active_project" = "$PROJECT_ID" ] || die "the active gcloud project is not the project of the Terraform stack (set it with gcloud config set project)"
+  # The project is not passed: the command uses the active one, which was just compared.
+  endpoint="$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" --format 'value(endpoint)' 2> /dev/null < /dev/null)" \
+    || die "gcloud could not describe the GKE cluster '$CLUSTER_NAME' in $CLUSTER_LOCATION (are you signed in, and is the cluster there?)"
+  [ -n "$endpoint" ] || die "the GKE cluster '$CLUSTER_NAME' has no endpoint yet (is it still being created?)"
+  server="$(kubectl config view --minify --context "$CONTEXT" -o 'jsonpath={.clusters[0].cluster.server}' 2> /dev/null)" || die "could not read the kubeconfig"
+  [ "$server" = "https://$endpoint" ] || die "context '$CONTEXT' does not point at the GKE cluster '$CLUSTER_NAME' from Terraform (run scripts/gke-credentials.sh)"
+}
+
+if [ "$DRY_RUN" -eq 1 ] && [ "$CLOUD" = "gcp" ]; then
+  info "would confirm that kubectl context '$CONTEXT' exists and points at the GKE cluster from Terraform,"
+  info "and that the active gcloud project is the project from Terraform (compared, not printed)"
+elif [ "$DRY_RUN" -eq 1 ]; then
+  info "would confirm that kubectl context '$CONTEXT' exists and points at the EKS cluster from Terraform,"
+  info "and that the AWS credentials belong to the account from Terraform"
+else
+  "check_${CLOUD}_target"
 
   info "target: cluster '$CLUSTER_NAME' in $REGION via context '$CONTEXT'"
   if [ "$ASSUME_YES" -ne 1 ]; then
@@ -410,8 +518,11 @@ bool_word() { if [ "$1" -eq 1 ]; then echo true; else echo false; fi; }
 
 # The labels select which add-ons a cluster gets; the annotations carry identifiers that the
 # ApplicationSets turn into Helm parameters. None of it is stored in Git.
+# On gcp, project-id, the two service account emails and secrets-prefix are empty: ApplicationSets that select the cluster read them,
+# but only for features this script does not switch on there, and the project ID is not written to the cluster.
 build_cluster_secret() {
   jq -n \
+    --arg cloud "$CLOUD" \
     --arg external_dns "$(bool_word "$ENABLE_EXTERNAL_DNS")" \
     --arg dns01 "$(bool_word "$ENABLE_DNS01")" \
     --arg data "$(bool_word "$ENABLE_DATA")" \
@@ -431,6 +542,7 @@ build_cluster_secret() {
     --arg vpc_id "$VPC_ID" \
     --arg vpc_cidr "$VPC_CIDR" \
     --arg service_cidr "$SERVICE_CIDR" \
+    --arg control_plane_cidr "$CONTROL_PLANE_CIDR" \
     --arg lbc_role "$LBC_ROLE_ARN" \
     --arg extdns_role "$EXTERNAL_DNS_ROLE_ARN" \
     --arg certmgr_role "$CERT_MANAGER_ROLE_ARN" \
@@ -446,7 +558,7 @@ build_cluster_secret() {
         labels: {
           "argocd.argoproj.io/secret-type": "cluster",
           "platform.example/managed": "true",
-          "platform.example/cloud": "aws",
+          "platform.example/cloud": $cloud,
           "platform.example/external-dns": $external_dns,
           "platform.example/dns01": $dns01,
           "platform.example/data": $data,
@@ -459,7 +571,19 @@ build_cluster_secret() {
           "platform.example/apps": $apps,
           "platform.example/apps-profile": $apps_profile
         },
-        annotations: {
+        annotations: (if $cloud == "gcp" then {
+          "platform.example/cluster-name": $cluster_name,
+          "platform.example/region": $region,
+          "platform.example/vpc-cidr": $vpc_cidr,
+          "platform.example/service-cidr": $service_cidr,
+          "platform.example/control-plane-cidr": $control_plane_cidr,
+          "platform.example/project-id": "",
+          "platform.example/cert-manager-sa-email": "",
+          "platform.example/external-dns-sa-email": "",
+          "platform.example/secrets-prefix": "",
+          "platform.example/dns-domain": $domain,
+          "platform.example/acme-email": $email
+        } else {
           "platform.example/cluster-name": $cluster_name,
           "platform.example/region": $region,
           "platform.example/account-id": $account_id,
@@ -474,7 +598,7 @@ build_cluster_secret() {
           "platform.example/hosted-zone-id": $zone,
           "platform.example/dns-domain": $domain,
           "platform.example/acme-email": $email
-        }
+        } end)
       },
       type: "Opaque",
       stringData: {

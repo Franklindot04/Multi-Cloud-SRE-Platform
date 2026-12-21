@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# A fake AWS CLI for the GKE tests in scripts/test-scripts.sh. Nothing on the gcp path may call it, so every call is recorded in
+# $FAKE_STATE/aws.log. With the marker aws-ok it answers the two calls the aws path of scripts/bootstrap-argocd.sh makes.
+set -eu
+
+[ "$*" != "fake-identity" ] || { echo "FAKE_AWS=1"; exit 0; }
+state="${FAKE_STATE:?FAKE_STATE is not set}"
+echo "$*" >> "$state/aws.log"
+[ -e "$state/aws-ok" ] || { echo "error: this path must not call aws" >&2; exit 97; }
+
+case "$*" in
+  "eks describe-cluster --name multi-cloud-sre-dev --region eu-north-1 --query cluster.endpoint --output text") echo "https://eks.example.com" ;;
+  "sts get-caller-identity --query Account --output text") echo "123456789012" ;;
+  *)
+    echo "fake aws: unexpected call: $*" >&2
+    exit 99
+    ;;
+esac

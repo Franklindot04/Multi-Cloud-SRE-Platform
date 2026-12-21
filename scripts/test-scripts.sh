@@ -6,6 +6,8 @@
 # the fakes are in scripts/tests/fakes. It also tests the
 # --enable-observability flag of scripts/bootstrap-argocd.sh (dry run only) and the observability checks of
 # scripts/chart-contract-check.py, and runs the chaos framework tests (scripts/chaos-tests.sh).
+# scripts/gke-credentials.sh, the --cloud gcp path of scripts/bootstrap-argocd.sh and the cloud each ApplicationSet selects are tested
+# against the fakes in scripts/tests/fakes/gke.
 # Plain bash (3.2 compatible), no framework, no network. Fixtures are in scripts/tests/fixtures.
 #
 #   scripts/test-scripts.sh
@@ -4402,6 +4404,396 @@ SECPY
     contract "$sc/default.yaml" hooks "$chart"
   done
   check "the default mode of each chart still renders ordinary resources next to its hooks" test "$rc" -eq 0
+fi
+
+echo "gke-credentials.sh"
+
+gke_fakes="$PWD/scripts/tests/fakes/gke"
+gke_state="$work/gke-state"
+gke_project="example-project"
+gke_name="multi-cloud-sre-dev"
+gke_entry="gke_${gke_project}_europe-north1-a_${gke_name}"
+gke_endpoint="203.0.113.10"
+gke_help="$work/gke-help"
+credentials="./scripts/gke-credentials.sh"
+: > "$work/gke-kubeconfig"
+: > "$work/gke-all-output"
+mkdir -p "$work/gke-cloudsdk"
+
+# The same for the Google Cloud and Terraform settings of the caller's shell as for the AWS ones at the top.
+for var in $(env | sed -n 's/^\(CLOUDSDK_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(GOOGLE_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(TF_[A-Za-z0-9_]*\)=.*/\1/p; s/^\(FAKE_[A-Za-z0-9_]*\)=.*/\1/p'); do
+  unset "$var"
+done
+
+# The fakes, and only the fakes, must be what the scripts find: refuse to go on otherwise, because a real tool could reach a real cloud.
+# The shell remembers where it found a command it ran before (helm, above) and would not look at the new PATH, hence hash -r.
+hash -r
+for tool in gcloud kubectl terraform helm aws; do
+  found="$(PATH="$gke_fakes:$PATH" command -v "$tool" || true)"
+  if [ "$found" != "$gke_fakes/$tool" ] || [ "$(PATH="$gke_fakes:$PATH" "$tool" fake-identity 2> /dev/null)" != "FAKE_$(echo "$tool" | tr '[:lower:]' '[:upper:]')=1" ]; then
+    echo "FATAL: the $tool on the PATH is not the fake ($found): refusing to run the GKE tests, because one could reach a real account or cluster" >&2
+    exit 1
+  fi
+done
+ok "gcloud, kubectl, terraform, helm and aws resolve to the fakes"
+
+# new_gke_state: an applied stack, the right active project and a kubeconfig with one unrelated context.
+new_gke_state() {
+  rm -rf "$gke_state"
+  mkdir -p "$gke_state/outputs"
+  printf '%s' "$gke_project" > "$gke_state/project"
+  printf '%s\n' "$gke_project" > "$gke_state/active-project"
+  printf '%s\n' "$gke_endpoint" > "$gke_state/endpoint"
+  echo "other-cluster other-entry https://198.51.100.7" > "$gke_state/contexts"
+  printf '%s' "$gke_project" > "$gke_state/outputs/project_id"
+  printf '%s' "$gke_name" > "$gke_state/outputs/cluster_name"
+  printf 'europe-north1-a' > "$gke_state/outputs/cluster_location"
+  printf 'europe-north1' > "$gke_state/outputs/region"
+  printf '10.20.0.0/16' > "$gke_state/outputs/vpc_cidr"
+  printf '10.20.16.0/20' > "$gke_state/outputs/services_cidr"
+  printf '172.16.0.0/28' > "$gke_state/outputs/master_ipv4_cidr"
+}
+
+# gke_run COMMAND ARGS...: run a script against the fakes, with an empty kubeconfig and an empty gcloud configuration in case a real
+# tool were ever started. Standard output is in $work/gout, standard error in $work/gerr, both in $work/gboth, the status in $rc.
+gke_run() {
+  rc=0
+  PATH="${gke_path:-$gke_fakes:$PATH}" FAKE_STATE="$gke_state" KUBECONFIG="$work/gke-kubeconfig" CLOUDSDK_CONFIG="$work/gke-cloudsdk" \
+    "$@" > "$work/gout" 2> "$work/gerr" < /dev/null || rc=$?
+  cat "$work/gout" "$work/gerr" > "$work/gboth"
+  cat "$work/gboth" >> "$work/gke-all-output"
+}
+
+# clean_output [FILE]: no project ID, long context name, account or control plane address in the output.
+clean_output() { ! grep -qF -e "$gke_project" -e 'gke_' -e 'operator@' -e "$gke_endpoint" "${1:-$work/gboth}"; }
+# gke_refused TEXT: the last run failed, said TEXT and gave nothing away.
+gke_refused() { [ "$rc" -ne 0 ] && grep -qF -- "$1" "$work/gerr" && clean_output; }
+
+new_gke_state
+gke_run "$credentials"
+check "the helper exits 0" test "$rc" -eq 0
+check "it prints the new context name and nothing else" test "$(cat "$work/gboth")" = "$gke_name"
+check "the context points at the cluster gcloud described" grep -qxF "$gke_name $gke_entry https://$gke_endpoint" "$gke_state/contexts"
+check "no context keeps the long name" test "$(grep -c '^gke_' "$gke_state/contexts")" = 0
+check "another context is left alone" grep -q '^other-cluster other-entry ' "$gke_state/contexts"
+check "the project ID is not on the gcloud command line" clean_output "$gke_state/gcloud.log"
+check "the outputs are read by name, never with -json" test "$(grep -c -- '-json' "$gke_state/terraform.log")" = 0
+
+gke_run "$credentials"
+check "a second run replaces the context of the same cluster" test "$rc" -eq 0 -a "$(cat "$work/gboth")" = "$gke_name" -a "$(grep -c "^$gke_name " "$gke_state/contexts")" = 1
+
+echo "203.0.113.20" > "$gke_state/endpoint"
+gke_run "$credentials"
+check "and picks up the new address of a re-created cluster" grep -qxF "$gke_name $gke_entry https://203.0.113.20" "$gke_state/contexts"
+
+for entry in "arn:aws:eks:eu-north-1:123456789012:cluster/$gke_name" "gke_another-project_europe-north1-a_$gke_name"; do
+  new_gke_state
+  echo "$gke_name $entry https://198.51.100.9" >> "$gke_state/contexts"
+  gke_before="$(cksum < "$gke_state/contexts")"
+  gke_run "$credentials"
+  check "a context of that name on another cluster is refused (${entry%%[:_]*})" gke_refused "a kubectl context named '$gke_name' exists and points at another cluster"
+  check "and the refusal does not name that cluster, and leaves the kubeconfig as it was" test "$(grep -c -e 'another-project' -e '123456789012' "$work/gboth")" = 0 -a "$(cksum < "$gke_state/contexts")" = "$gke_before"
+  check "and gcloud was not called" test ! -e "$gke_state/gcloud.log"
+done
+
+new_gke_state
+: > "$gke_state/gcloud-fails"
+gke_run "$credentials"
+check "a gcloud failure is reported without the project or the account" gke_refused "gcloud could not get the credentials of cluster '$gke_name'"
+
+new_gke_state
+: > "$gke_state/no-context"
+gke_run "$credentials"
+check "a kubeconfig without the expected context is reported" gke_refused "the kubeconfig has no context for cluster '$gke_name'"
+
+new_gke_state
+: > "$gke_state/rename-fails"
+gke_run "$credentials"
+check "a rename failure is reported without the long name" gke_refused "could not name the context '$gke_name'"
+
+for output in cluster_name cluster_location project_id; do
+  new_gke_state
+  rm "$gke_state/outputs/$output"
+  gke_run "$credentials"
+  check "a missing output $output is reported without what Terraform said" gke_refused "could not read the Terraform output $output"
+  new_gke_state
+  printf 'Not %s valid' "$gke_project" > "$gke_state/outputs/$output"
+  gke_run "$credentials"
+  check "an output $output in another format is refused without showing it" gke_refused "Terraform output $output is empty or has an unexpected format"
+done
+
+new_gke_state
+gke_run "$credentials" "$gke_project"
+check "an unknown argument is refused without repeating it" gke_refused "unknown argument"
+gke_run "$credentials" --help
+check "the help exits 0 and calls nothing" test "$rc" -eq 0 -a ! -e "$gke_state/terraform.log" -a ! -e "$gke_state/kubectl.log"
+
+echo "bootstrap-argocd.sh --cloud gcp"
+
+gke_warning="no default-deny network policy on this cluster yet in"
+# with_context: the kubeconfig as the helper leaves it.
+with_context() { echo "$gke_name $gke_entry https://$gke_endpoint" >> "$gke_state/contexts"; }
+gke_bootstrap() { gke_run "$bootstrap" --cloud gcp --context "$gke_name" --yes "$@"; }
+gke_applied() { [ -e "$gke_state/applied.json" ]; }
+gke_changed_nothing() { ! gke_applied && [ ! -e "$gke_state/helm.log" ]; }
+annotation() { jq -r --arg k "platform.example/$1" '.metadata.annotations[$k] // "absent"' "$gke_state/applied.json"; }
+
+new_gke_state
+gke_run "$credentials"
+gke_bootstrap
+check "the gcp bootstrap exits 0 with the context of the helper" test "$rc" -eq 0
+check "nothing it prints has the project, an account or an address in it" clean_output
+check "it installs Argo CD on that context and applies the root Application" test "$(grep -c -e "--kube-context $gke_name" "$gke_state/helm.log")" = 1 -a "$(grep -c "^--context $gke_name apply -f platform/argocd/bootstrap$" "$gke_state/kubectl.log")" = 1
+check "it names the target" grep -qF "target: cluster '$gke_name' in europe-north1 via context '$gke_name'" "$work/gout"
+check "the cluster Secret is labelled gcp" test "$(jq -r '.metadata.labels["platform.example/cloud"]' "$gke_state/applied.json")" = gcp
+check "service-cidr comes from services_cidr" test "$(annotation service-cidr)" = 10.20.16.0/20
+check "vpc-cidr comes from vpc_cidr" test "$(annotation vpc-cidr)" = 10.20.0.0/16
+check "control-plane-cidr comes from master_ipv4_cidr" test "$(annotation control-plane-cidr)" = 172.16.0.0/28
+check "the AWS identifiers are absent" test "$(for a in account-id vpc-id lbc-role-arn external-dns-role-arn cert-manager-role-arn external-secrets-role-arn hosted-zone-id; do annotation "$a"; done | sort -u)" = absent
+check "the project ID is not in the Secret" clean_output "$gke_state/applied.json"
+check "nor on a gcloud, kubectl or helm command line of the bootstrap" test "$(cat "$gke_state/gcloud.log" "$gke_state/helm.log" "$gke_state/kubectl.log" | grep -v 'config rename-context' | grep -c "$gke_project")" = 0
+check "aws was never called" test ! -e "$gke_state/aws.log"
+check "without an opt-in layer there is no network policy warning" test "$(grep -c "$gke_warning" "$work/gboth")" = 0
+
+# The same run with no aws command at all on the PATH.
+mkdir -p "$work/gke-bin"
+for tool in gcloud kubectl terraform helm; do ln -sf "$gke_fakes/$tool" "$work/gke-bin/$tool"; done
+ln -sf "$(command -v jq)" "$work/gke-bin/jq"
+new_gke_state
+with_context
+if PATH="$work/gke-bin:/usr/bin:/bin" command -v aws > /dev/null 2>&1; then
+  echo "  skip  this machine has an aws command in /usr/bin, so running without one cannot be tested"
+else
+  gke_path="$work/gke-bin:/usr/bin:/bin" gke_bootstrap
+  check "the gcp bootstrap runs on a machine without the aws CLI" test "$rc" -eq 0
+fi
+if PATH="$stubs:/usr/bin:/bin" command -v gcloud > /dev/null 2>&1; then
+  echo "  skip  this machine has a gcloud command in /usr/bin, so running without one cannot be tested"
+else
+  ln -sf "$gke_fakes/aws" "$work/gke-bin/aws"
+  rm "$work/gke-bin/gcloud"
+  gke_path="$work/gke-bin:/usr/bin:/bin" gke_bootstrap
+  check "and asks for gcloud when it is missing" gke_refused "missing required tools: gcloud"
+fi
+
+new_gke_state
+echo "$gke_name $gke_entry https://198.51.100.9" >> "$gke_state/contexts"
+gke_bootstrap
+check "a context that points at another cluster is refused" gke_refused "context '$gke_name' does not point at the GKE cluster '$gke_name' from Terraform"
+check "neither address is shown, and nothing was installed" test "$(grep -c -e '198.51.100.9' -e "$gke_endpoint" "$work/gboth")" = 0 -a ! -e "$gke_state/helm.log" -a ! -e "$gke_state/applied.json"
+
+new_gke_state
+gke_bootstrap
+check "a context that does not exist is refused, naming the helper" gke_refused "does not exist (scripts/gke-credentials.sh creates it)"
+
+new_gke_state
+with_context
+echo "another-project" > "$gke_state/active-project"
+gke_bootstrap
+check "a project mismatch is refused" gke_refused "the active gcloud project is not the project of the Terraform stack"
+check "and prints neither project" test "$(grep -c -e "$gke_project" -e 'another-project' "$work/gboth")" = 0
+check "and installs nothing" gke_changed_nothing
+rm "$gke_state/active-project"
+gke_bootstrap
+check "an unset gcloud project is refused the same way" gke_refused "the active gcloud project is not the project of the Terraform stack"
+
+new_gke_state
+with_context
+: > "$gke_state/gcloud-fails"
+gke_bootstrap
+check "a gcloud failure is reported without the project or the account" gke_refused "gcloud could not describe the GKE cluster '$gke_name'"
+check "and installs nothing" gke_changed_nothing
+
+for output in cluster_name cluster_location region vpc_cidr services_cidr master_ipv4_cidr project_id; do
+  new_gke_state
+  with_context
+  rm "$gke_state/outputs/$output"
+  gke_bootstrap
+  check "a missing output $output is reported without what Terraform said" gke_refused "could not read the Terraform output $output"
+  printf 'Not %s valid' "$gke_project" > "$gke_state/outputs/$output"
+  gke_bootstrap
+  check "an output $output in another format is refused without showing it" gke_refused "Terraform output $output is empty or has an unexpected format"
+done
+
+new_gke_state
+with_context
+gke_bootstrap --enable-external-secrets
+check "--enable-external-secrets is refused, with the reason and what to do instead" gke_refused "--enable-external-secrets is not available with --cloud gcp: it reads AWS Systems Manager Parameter Store. On GKE the passwords are generated in the cluster, which is the default and needs no flag"
+check "before anything is read" test ! -e "$gke_state/terraform.log" -a ! -e "$gke_state/gcloud.log"
+gke_bootstrap --enable-external-dns --dns-domain gke.example.com
+check "--enable-external-dns is refused" gke_refused "are not available with --cloud gcp yet"
+gke_bootstrap --enable-dns01 --acme-email you@example.com
+check "--enable-dns01 is refused" gke_refused "are not available with --cloud gcp yet"
+gke_bootstrap --hosted-zone-id Z0EXAMPLE
+check "--hosted-zone-id is refused" gke_refused "is a Route 53 zone and is not available with --cloud gcp"
+gke_run "$bootstrap" --cloud gcp --context "$gke_entry" --dry-run
+check "the long context name is refused without repeating it" gke_refused "run scripts/gke-credentials.sh and pass the context name it prints"
+gke_run "$bootstrap" --cloud azure --context "$gke_name" --dry-run
+check "another cloud is refused" gke_refused "--cloud must be aws or gcp, got 'azure'"
+gke_run "$bootstrap" --context "$gke_name" --cloud
+check "--cloud needs a value" gke_refused "--cloud needs a value"
+
+# warned_for NAMESPACES FLAGS...: one warning, listing exactly these namespaces, and the run goes on.
+warned_for() {
+  local namespaces="$1"
+  shift
+  new_gke_state
+  with_context
+  IMAGES_FILE="$rem_images/pinned.yaml" gke_bootstrap "$@"
+  [ "$rc" -eq 0 ] && gke_applied && [ "$(grep -c "$gke_warning" "$work/gboth")" = 1 ] && grep -qF "$gke_warning: $namespaces (" "$work/gerr"
+}
+check "the data layer warns about its namespace and goes on" warned_for "data" --enable-data
+check "observability warns about its namespace" warned_for "observability" --enable-observability
+check "remediation adds no namespace, because it runs in observability" warned_for "observability" --enable-observability --enable-remediation
+check "the policy engine warns about kyverno" warned_for "kyverno" --enable-policy
+check "progressive delivery warns about argo-rollouts" warned_for "argo-rollouts" --enable-progressive-delivery
+check "all of them together give one warning with every namespace" warned_for "data, observability, kyverno, argo-rollouts" --enable-data --enable-observability --enable-remediation --enable-policy --enable-progressive-delivery
+new_gke_state
+with_context
+gke_bootstrap --enable-apps
+check "the services alone give no warning: their chart carries its policies" test "$rc" -eq 0 -a "$(grep -c "$gke_warning" "$work/gboth")" = 0
+
+new_gke_state
+gke_run "$bootstrap" --cloud gcp --context "$gke_name" --dry-run --enable-data --enable-observability --enable-policy --enable-progressive-delivery --enable-apps --apps-profile data
+check "the gcp dry run exits 0" test "$rc" -eq 0
+check "and calls no tool at all" test "$(find "$gke_state" -name '*.log' | wc -l | tr -d ' ')" = 0
+check "it says which outputs it would read and that the project is only compared" grep -q 'project_id (only to compare, never printed)' "$work/gout"
+check "and what it would confirm" grep -q 'points at the GKE cluster from Terraform' "$work/gout"
+check "it shows the label and the three ranges" test "$(grep -c -e '"platform.example/cloud": "gcp"' -e '"platform.example/vpc-cidr": "<vpc_cidr>"' -e '"platform.example/service-cidr": "<services_cidr>"' -e '"platform.example/control-plane-cidr": "<master_ipv4_cidr>"' "$work/gout")" = 4
+check "and the network policy warning" grep -qF "$gke_warning: data, observability, kyverno, argo-rollouts (" "$work/gerr"
+check "and nothing about AWS" test "$(grep -c -e 'EKS cluster from Terraform' -e 'AWS credentials' -e 'account-id' "$work/gboth")" = 0
+sed -n '/^{$/,/^}$/p' "$work/gout" > "$work/secret-gcp.json"
+
+"$bootstrap" --help > "$gke_help"
+check "the help covers --cloud, its default, the helper and what gcp refuses" test "$(sed -n '/--cloud aws|gcp/,/--dry-run/p' "$gke_help" | grep -c -e 'default: aws' -e 'scripts/gke-credentials.sh' -e 'Refused with gcp: --enable-external-secrets')" = 3
+
+# The aws path, for real against the fakes: it is the default, and it needs and calls nothing of Google Cloud.
+new_gke_state
+: > "$gke_state/aws-ok"
+echo "eks-context eks-entry https://eks.example.com" >> "$gke_state/contexts"
+jq -n --arg name "$gke_name" '{
+  cluster_name: $name, region: "eu-north-1", account_id: "123456789012", vpc_id: "vpc-0abc", vpc_cidr_block: "10.0.0.0/16",
+  service_cidr_block: "172.20.0.0/16", aws_load_balancer_controller_role_arn: "arn:aws:iam::123456789012:role/lbc"
+} | map_values({value: .})' > "$gke_state/aws-outputs.json"
+gke_run "$bootstrap" --context eks-context --yes --enable-data
+check "without --cloud the aws path still runs to the end" test "$rc" -eq 0
+check "and labels the cluster aws, with its own ranges and identifiers" test "$(jq -r '.metadata.labels["platform.example/cloud"]' "$gke_state/applied.json") $(annotation service-cidr) $(annotation vpc-cidr) $(annotation vpc-id)" = "aws 172.20.0.0/16 10.0.0.0/16 vpc-0abc"
+check "and has no control plane range, no gcloud call and no network policy warning" test "$(annotation control-plane-cidr)" = absent -a ! -e "$gke_state/gcloud.log" -a "$(grep -c "$gke_warning" "$work/gboth")" = 0
+cp "$work/gboth" "$work/aws-default"
+gke_run "$bootstrap" --cloud aws --context eks-context --yes --enable-data
+check "--cloud aws is the same as the default" cmp "$work/aws-default" "$work/gboth"
+gke_run "$bootstrap" --context test-context --dry-run
+sed -n '/^{$/,/^}$/p' "$work/gout" > "$work/secret-aws.json"
+
+check "no output of any run above has the project, an account or the endpoint in it" clean_output "$work/gke-all-output"
+
+echo "ApplicationSets per cloud"
+
+# Which cloud each ApplicationSet deploys to when every optional layer is on. A new ApplicationSet has to be added here.
+cat > "$work/clouds.txt" << 'CLOUDS'
+10-priority-classes aws gcp
+20-cert-manager-aws aws
+21-cert-manager-gcp gcp
+30-cert-manager-issuers-aws aws
+31-cert-manager-issuers-gcp gcp
+40-metrics-server aws
+50-aws-load-balancer-controller aws
+60-external-dns-aws aws
+61-external-dns-gcp gcp
+70-data-namespaces aws gcp
+71-data-storage aws gcp
+72-data-secrets aws gcp
+73-data-cnpg-operator aws gcp
+74-data-rabbitmq-operator aws gcp
+75-data-postgres aws gcp
+76-data-valkey aws gcp
+77-data-rabbitmq aws gcp
+78-data-rabbitmq-credentials aws gcp
+79-data-network-policies aws
+80-apps-notifier aws gcp
+81-apps-payments aws gcp
+82-apps-orders aws gcp
+83-apps-gateway aws gcp
+84-policy-kyverno aws gcp
+85-policy-network-policies aws
+86-policy-policies aws gcp
+87-eso-operator aws
+88-eso-store aws
+89-eso-network-policies aws
+90-observability-secrets aws gcp
+91-observability-stack aws gcp
+92-observability-collector aws gcp
+93-observability-monitors aws gcp
+94-observability-dashboards aws gcp
+95-observability-loki aws gcp
+96-observability-alloy aws gcp
+97-observability-tempo aws gcp
+98-observability-network-policies aws
+99-delivery-argo-rollouts aws gcp
+100-delivery-network-policies aws
+101-observability-remediation aws gcp
+CLOUDS
+
+# Reads the ApplicationSets of a directory and the two cluster Secrets the dry runs printed. Every optional label is set to true, so the
+# cloud label alone decides, and prints "OK|BAD <what>" for each ApplicationSet and for the annotations it reads.
+cat > "$work/clouds.py" << 'PYEOF'
+import json
+import pathlib
+import re
+import sys
+
+import yaml
+
+apps, table, *secrets = sys.argv[1:]
+clusters = {}
+for path in secrets:
+    meta = json.load(open(path, encoding="utf-8"))["metadata"]
+    labels = {k: "true" if v == "false" else v for k, v in meta["labels"].items()}
+    clusters[labels["platform.example/cloud"]] = (labels, meta["annotations"])
+wanted = {line.split()[0]: line.split()[1:] for line in open(table, encoding="utf-8")}
+seen = {}
+for path in sorted(pathlib.Path(apps).glob("*.yaml")):
+    text = path.read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    if doc["kind"] != "ApplicationSet":
+        continue
+    selected = []
+    for generator in doc["spec"]["generators"]:
+        selector = generator["clusters"]["selector"]
+        if set(selector) != {"matchLabels"}:
+            print("BAD", path.stem, "uses a selector this test does not evaluate")
+        for cloud, (labels, annotations) in sorted(clusters.items()):
+            if all(labels.get(k) == v for k, v in selector.get("matchLabels", {}).items()):
+                selected.append(cloud)
+                read = set(re.findall(r'metadata\.annotations "platform\.example/([a-z0-9-]+)"', text))
+                for key in sorted(k for k in read if "platform.example/" + k not in annotations):
+                    print("BAD", path.stem, "reads the annotation", key, "which a", cloud, "cluster does not have")
+    seen[path.stem] = selected
+for stem in sorted(set(seen) | set(wanted), key=lambda s: int(s.split("-")[0])):
+    got, want = seen.get(stem), wanted.get(stem)
+    state = "OK" if got == want else "BAD"
+    print(state, stem, "selects", " and ".join(got or ["nothing"]), "" if got == want else "(expected %s)" % want)
+PYEOF
+
+if [ -z "$contract_py" ]; then
+  echo "  skip  no Python with PyYAML found (installing yamllint provides it)"
+else
+  "$contract_py" "$work/clouds.py" platform/argocd/apps "$work/clouds.txt" "$work/secret-aws.json" "$work/secret-gcp.json" > "$work/clouds.out" 2>&1 \
+    || bad "the ApplicationSet selectors cannot be evaluated: $(tail -1 "$work/clouds.out")"
+  while read -r state text; do
+    if [ "$state" = "OK" ]; then ok "$text"; else bad "$text"; fi
+  done < "$work/clouds.out"
+  check "every ApplicationSet was looked at" test "$(grep -c '^OK' "$work/clouds.out")" = "$(grep -l '^kind: ApplicationSet$' platform/argocd/apps/*.yaml | wc -l | tr -d ' ')"
+
+  # The check has to be able to fail, both ways, and for an annotation the bootstrap does not write.
+  mkdir -p "$work/clouds-apps"
+  cp platform/argocd/apps/*.yaml "$work/clouds-apps/"
+  sed '/platform.example\/cloud: aws/d' platform/argocd/apps/50-aws-load-balancer-controller.yaml > "$work/clouds-apps/50-aws-load-balancer-controller.yaml"
+  awk '{ print } /platform.example\/data: "true"/ { print "            platform.example/cloud: aws" }' platform/argocd/apps/75-data-postgres.yaml > "$work/clouds-apps/75-data-postgres.yaml"
+  "$contract_py" "$work/clouds.py" "$work/clouds-apps" "$work/clouds.txt" "$work/secret-aws.json" "$work/secret-gcp.json" > "$work/clouds.out" 2>&1 || true
+  check "an AWS-only ApplicationSet that selects a gcp cluster is found" grep -q '^BAD 50-aws-load-balancer-controller selects aws and gcp' "$work/clouds.out"
+  check "and so is a cloud-agnostic one that leaves gcp out" grep -q '^BAD 75-data-postgres selects aws (' "$work/clouds.out"
+  check "and an annotation a gcp cluster does not have" grep -q '^BAD 50-aws-load-balancer-controller reads the annotation vpc-id which a gcp cluster does not have' "$work/clouds.out"
 fi
 
 echo "chaos framework (scripts/chaos-tests.sh)"

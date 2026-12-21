@@ -130,14 +130,21 @@ terraform output -raw vpc_cidr; echo           # the VPC /16: nodes, pods and Se
 terraform output -raw master_ipv4_cidr; echo   # the control plane /28, outside the VPC
 ```
 
-Never run `terraform output project_id`, `terraform output -raw project_id` or `terraform output -json`: asking for a sensitive output by name, `-raw` and `-json` all print it in clear text, and scripts must not do it either. Several other outputs contain the project ID as part of their value (`get_credentials_command`, `workload_pool`, `node_service_account_email`, `kms_key_id`, `network_id` and the add-on service account emails), so do not paste the full `terraform output` listing into a ticket or chat either. The kubeconfig context name that `get-credentials` writes contains it too.
+Never run `terraform output project_id`, `terraform output -raw project_id` or `terraform output -json`: asking for a sensitive output by name, `-raw` and `-json` all print it in clear text. `scripts/gke-credentials.sh` and `scripts/bootstrap-argocd.sh` read it into a variable, to select or compare the project, and never print it; no other script should read it. Several other outputs contain the project ID as part of their value (`get_credentials_command`, `workload_pool`, `node_service_account_email`, `kms_key_id`, `network_id` and the add-on service account emails), so do not paste the full `terraform output` listing into a ticket or chat either. The kubeconfig context name that a plain `get-credentials` writes contains it too, which is why the next step uses a script.
 
 ## Kubeconfig
 
+From the repository root:
+
 ```bash
-$(terraform output -raw get_credentials_command)
-kubectl config current-context
+scripts/gke-credentials.sh
 ```
+
+It reads the cluster name, its location and the project ID from the Terraform outputs, gets the credentials, and names the context after the cluster. It prints that name and nothing else, for example `multi-cloud-sre-dev`; use it as `<GKE_CONTEXT>` below. The cluster also becomes the current context.
+
+- Running it again replaces the context, for example after the cluster was re-created with a new address. If a context of that name belongs to another cluster, such as an EKS context renamed to the same default cluster name, it changes nothing and says so: rename or delete that context first.
+- When a step fails, it says which one, without the message of `terraform`, `gcloud` or `kubectl`, because those name the project or the account. Run the failing command yourself for the details, and do not paste its output anywhere.
+- Only the context is renamed. The cluster and user entries in the kubeconfig keep the names `gcloud` gave them, which contain the project ID: list contexts with `kubectl config get-contexts -o name`, and do not paste the output of `kubectl config get-contexts` or `kubectl config view`.
 
 This needs `gke-gcloud-auth-plugin` on your path, and your IP in `master_authorized_cidrs`. If the IP changes, update the variable and apply.
 
@@ -162,6 +169,46 @@ kubectl delete pod smoke-test
 ```
 
 The image comes from a non-Google registry, so it can only be pulled over Cloud NAT. Check the NAT with `gcloud compute routers nats list --router "$(terraform output -raw network_name)" --region europe-north1`.
+
+## Bootstrap Argo CD
+
+In the GCP stage, Argo CD runs on the GKE cluster itself and manages only that cluster ([ADR-0031](../adr/0031-argocd-hub-on-gke.md)). It needs `kubectl`, `helm`, `jq`, `terraform` and `gcloud`, and not the AWS CLI. The active `gcloud` project must be the project of the stack (`gcloud config set project <PROJECT_ID>`), and the GitOps definitions must be on `main` in GitHub.
+
+From the repository root, with the context name that `scripts/gke-credentials.sh` printed:
+
+```bash
+./scripts/bootstrap-argocd.sh --cloud gcp --context <GKE_CONTEXT> --dry-run
+./scripts/bootstrap-argocd.sh --cloud gcp --context <GKE_CONTEXT>
+```
+
+The script stops before it changes anything unless the context's server is the endpoint of the cluster from Terraform and the active `gcloud` project is the project from Terraform. It prints neither the project nor the endpoint. It refuses a context that still has the long `gke_` name.
+
+It labels the cluster Secret `platform.example/cloud: gcp` and writes these annotations for the charts:
+
+| Annotation | Terraform output |
+| --- | --- |
+| `platform.example/cluster-name`, `platform.example/region` | `cluster_name`, `region` |
+| `platform.example/vpc-cidr` | `vpc_cidr` |
+| `platform.example/service-cidr` | `services_cidr` |
+| `platform.example/control-plane-cidr` | `master_ipv4_cidr`: the control plane is outside the VPC, so `vpc-cidr` does not cover it. No chart reads it yet; it is for the network policy rules to the API server |
+
+The opt-in flags are the same as on EKS ([Argo CD runbook](argocd.md)), except for what is AWS-only:
+
+| AWS-only | On GKE |
+| --- | --- |
+| AWS Load Balancer Controller and its IAM role | Not deployed. GKE has its own ingress controller, and the ingress of the gateway stays off by default |
+| metrics-server | Not deployed. GKE has it built in |
+| External Secrets Operator, `--enable-external-secrets` and `scripts/seed-secrets.sh` (Parameter Store) | The flag is refused. The passwords are generated in the cluster, which is the default and needs no flag |
+| `--hosted-zone-id` (Route 53) | Refused |
+| Network policy charts for `data`, `observability`, `kyverno` and `argo-rollouts` | Not deployed yet, so those namespaces have no default deny. The script warns with the list for the flags you set, and goes on. The services in `shop` carry their own policies |
+
+`--enable-external-dns` and `--enable-dns01` are not AWS-only, but the script refuses them on GKE for now: both add-ons need the project ID on the cluster Secret, and the script does not write it there.
+
+Then open the UI and rotate the password as in the [Argo CD runbook](argocd.md#apply-order), steps 4 and 5. Without optional layers, expect these Applications to become `Synced` and `Healthy`: `argocd`, `priority-classes-*`, `cert-manager-gcp-*` and `cert-manager-issuers-gcp-*`.
+
+```bash
+kubectl --context <GKE_CONTEXT> -n argocd get applications
+```
 
 ## Destroy
 
