@@ -40,10 +40,11 @@ argo-cd:
     resources:
       requests:
         cpu: 250m
-        memory: 512Mi
+        memory: 1Gi
       limits:
         cpu: "1"
-        memory: 1Gi
+        # GKE adds many API types to the controller's cluster cache; at 1Gi it was OOMKilled during sync.
+        memory: 2Gi
 
   server:
     replicas: 1
