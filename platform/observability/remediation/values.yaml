@@ -21,7 +21,7 @@ digests: {}
 # off: record every alert and read nothing. dry-run: record what would be read, read nothing. active: read and record
 # the snapshot. The kill switch (a ConfigMap named killSwitch in this namespace, created by hand, never in Git) stops
 # all of them except the records; see the runbook.
-mode: active
+mode: dry-run
 killSwitch: remediation-stop
 
 logLevel: info
