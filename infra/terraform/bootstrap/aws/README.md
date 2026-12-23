@@ -32,7 +32,7 @@ Override defaults with `-var` or a local `terraform.tfvars` (ignored by Git). Us
 
 The stack starts on local state. After the apply, move its state into the new bucket:
 
-1. Create `backend.tf` in this directory (the file is local to the maintainer's checkout; do not commit it unless the team decides to):
+1. Create `backend.tf` in this directory (the file is local to the maintainer's checkout and ignored by Git, because it names the state bucket):
 
    ```hcl
    terraform {

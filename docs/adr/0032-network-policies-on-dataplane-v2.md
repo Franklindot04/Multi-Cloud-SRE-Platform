@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-21
+- Updated: 2026-12-23, the inferred points were checked on a cluster, see [Verified on a cluster](#verified-on-a-cluster)
 
 Amends [ADR-0024](0024-network-policies.md) for GKE. The default deny, the namespaces and the paths that are allowed do not change; how a rule has to be written for a cluster on GKE does. On EKS nothing changes.
 
@@ -11,7 +12,7 @@ The policies of [ADR-0024](0024-network-policies.md) are written for the network
 
 GKE Dataplane V2 is built on Cilium and matches identities. A pod is its labels, a node is a node, and only what is left is an address. Several of the rules for EKS therefore do nothing there. Without a rule that works, a default deny would cut off DNS, the Kubernetes API and the webhooks.
 
-None of this has been tried on a cluster. The table says what is stated in the documentation and what is inferred from it.
+None of this had been tried on a cluster when it was decided. The table says what is stated in the documentation and what was inferred from it; the inferred points have since been [checked on a cluster](#verified-on-a-cluster).
 
 ## How each kind of flow is matched
 
@@ -52,7 +53,7 @@ The flow checker gets a mode, `--dataplane gke-dataplane-v2`, that evaluates the
 
 ## Checks on the first apply
 
-In this order, because each one explains the failures of the next. The commands are in the [network policy runbook](../runbooks/network-policies.md#on-gke-dataplane-v2).
+The results of the first session are under [Verified on a cluster](#verified-on-a-cluster). In this order, because each one explains the failures of the next. The commands are in the [network policy runbook](../runbooks/network-policies.md#on-gke-dataplane-v2).
 
 1. Dataplane V2 is on and the policies are present.
 2. DNS from a service pod, and which pods answer (**inferred**: `node-local-dns` when the cache is on).
@@ -100,6 +101,23 @@ Three points of the decision turned out differently or needed more detail:
 The External Secrets Operator is refused on GKE, so its policy chart stays as it is. The rule that lets Prometheus scrape it is still rendered and matches no pod.
 
 The flow matrix covers all five namespaces on GKE. It keeps one consequence of the kubelet rule as an allowed flow so that it stays visible: Prometheus may open TCP 10250 to an address outside the cluster.
+
+## Verified on a cluster
+
+The first full session on GKE (Kubernetes 1.36, Dataplane V2, zonal cluster) ran with the policies of all namespaces on. The four inferred points held, and no rule had to change:
+
+| Inferred | Result | How it was seen |
+| --- | --- | --- |
+| DNS: the policy sees the `node-local-dns` pods next to `kube-dns` | Confirmed | Pods under a default deny resolved names, with NodeLocal DNSCache on |
+| The API server is reached through the control plane range on 443 | Confirmed | The API server target of Prometheus was up, and `allow-kube-api-prometheus` is the only rule for it |
+| The kubelet rule without a peer | Confirmed | 12 of 12 kubelet targets up on 4 nodes |
+| Webhook calls come from the `konnectivity-agent` pods | Confirmed | The count of admission requests in Kyverno rose during a dry run on the server |
+
+The paths between the namespaces behaved as intended. The gateway reached orders, which also shows that a pod selector matches the pod behind a Service. An orders pod reached `platform-pg-rw` on 5432 and a gateway pod was refused.
+
+**A correction on CoreDNS.** The runbooks expected the CoreDNS target of Prometheus to be down on GKE, because the DNS pods there would not serve the metrics port 9153. It was up, 2 of 2. On GKE a CoreDNS target that is down is a fault like any other. All 25 Prometheus jobs were up.
+
+Whether an ipBlock with the node range reaches a kubelet was not part of these results, so it is still open. No rule depends on it.
 
 ## Alternatives considered
 

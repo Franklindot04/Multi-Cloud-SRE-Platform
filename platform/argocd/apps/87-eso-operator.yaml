@@ -34,6 +34,8 @@ spec:
       name: 'eso-operator-{{ .nameNormalized }}'
       labels:
         platform.example/addon: eso-operator
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

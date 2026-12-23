@@ -21,6 +21,8 @@ spec:
       name: 'cert-manager-gcp-{{ .nameNormalized }}'
       labels:
         platform.example/addon: cert-manager
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

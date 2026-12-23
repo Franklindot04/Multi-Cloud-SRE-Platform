@@ -2,15 +2,17 @@
 
 Runs a full session on the GKE cluster in `infra/terraform/environments/gcp`: prepare, apply, bootstrap, verify, tear down. The cluster is applied briefly and destroyed at the end of the session. The [network](gcp-network.md) is part of the same stack.
 
-**The platform has not run on a GKE cluster yet.** The commands are written from the manifests, the scripts and the documentation, and the scripts were tested against fakes. Write down what differs.
+One full session has run (Kubernetes 1.36, Dataplane V2, zonal): the apply, the bootstrap, the network checks and the whole teardown. What it taught is in the [first session notes](#first-session-notes). The checks after the network policies have not all been run on GKE: write down what differs.
 
 The session in order:
 
-1. [Before the session](#before-the-session): APIs and roles, the state bucket, the CPU quota, the local `terraform.tfvars`.
+1. [Before the session](#before-the-session): APIs and roles, the state bucket, the CPU and disk quotas, the local `terraform.tfvars`.
 2. [Apply](#apply), then [the credentials helper](#kubeconfig) and [a look at the cluster](#verify-the-cluster).
 3. [Bootstrap Argo CD](#bootstrap-argo-cd) with every flag of a full session.
 4. [The verification plan](#verification-plan): the network policies first, then the platform.
 5. [Teardown](#teardown) in order, and the [destroy checklist](#destroy-checklist).
+
+Read the [first session notes](#first-session-notes) before the apply.
 
 ## Cost
 
@@ -107,7 +109,7 @@ cd infra/terraform/environments/gcp
 cp backend.hcl.example backend.dev.hcl   # replace the placeholders
 ```
 
-### The CPU quota
+### The CPU and disk quotas
 
 The region has to have room for every node the pool may reach. An `e2-standard-2` has 2 vCPUs:
 
@@ -116,7 +118,9 @@ The region has to have room for every node the pool may reach. An `e2-standard-2
 | Verification without the node drain | 3, 4 | 8 | 10 |
 | With the whole chaos game day (the drain needs four ready nodes) | 4, 5 | 10 | 12 |
 
-A regional cluster needs three times as much. The boot disks take 50 GB each, and the claims of the data layer come on top.
+A regional cluster needs three times as much.
+
+The boot disks count too. `pd-balanced`, the default, is an SSD type for the quota: it counts against `SSD_TOTAL_GB` in the region, with the claims of the data layer on top. At the default 50 GB, five nodes (four and one surge node) take 250 GB before any claim.
 
 ```bash
 gcloud compute regions describe europe-north1 --flatten='quotas[]' \
@@ -127,7 +131,7 @@ gcloud compute project-info describe --flatten='quotas[]' \
   | grep -E '^CPUS_ALL_REGIONS[[:space:]]'
 ```
 
-Each line is a metric, its limit and what is in use. Expected: the limit less the use is at least the number in the table, for `CPUS` in the region, for `CPUS_ALL_REGIONS`, and for `PREEMPTIBLE_CPUS` when its limit is not zero (Spot nodes count there, and against `CPUS` when it is zero). `SSD_TOTAL_GB` covers the balanced disks. If a limit is too low, ask for a higher one on the Quotas page before the session, or plan a smaller one.
+Each line is a metric, its limit and what is in use. Expected: the limit less the use is at least the number in the table, for `CPUS` in the region, for `CPUS_ALL_REGIONS`, and for `PREEMPTIBLE_CPUS` when its limit is not zero (Spot nodes count there, and against `CPUS` when it is zero). `SSD_TOTAL_GB` must have room for the number of nodes, surge node included, times `gke_disk_size_gb`, plus the claims. If it does not, set `gke_disk_size_gb = 30`, or `gke_disk_type = "pd-standard"`, which is slower and does not count there. If another limit is too low, ask for a higher one on the Quotas page before the session, or plan a smaller one.
 
 ### The local tfvars
 
@@ -139,6 +143,7 @@ cp terraform.tfvars.example terraform.tfvars   # replace the placeholders
 ```
 
 - **The node counts** from the table above. Set them before the first apply: the pool starts with `gke_min_node_count` nodes, and changing that number later replaces the pool.
+- **The boot disks,** `gke_disk_size_gb` and `gke_disk_type`, from the quota check above.
 - **`gke_kms_name_suffix`.** A KMS key ring cannot be deleted, so the one of an earlier cluster of the same name still exists. Use an unused suffix (`-2`, then `-3`), or import the ring; see the [module README](../../infra/terraform/modules/gcp-gke/README.md#re-creating-the-cluster). Leave it empty for the first apply in a project.
 
 ## Apply
@@ -260,7 +265,7 @@ Then open the UI and rotate the password as in the [Argo CD runbook](argocd.md#a
 
 ## Verification plan
 
-In this order. **Stop at the first check that fails:** a later one cannot be trusted while an earlier one is wrong. The network policies come first because every layer has a default deny and the rules for Dataplane V2 are partly inferred ([ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md#checks-on-the-first-apply)). The steps in brackets are those of the [EKS plan](progressive-delivery.md#checks-for-the-next-apply-session), which has more detail on some of them. All of them are first-time checks on GKE.
+In this order. **Stop at the first check that fails:** a later one cannot be trusted while an earlier one is wrong. The network policies come first because every layer has a default deny and the rules for Dataplane V2 rest on points that were inferred and then [confirmed in one session](../adr/0032-network-policies-on-dataplane-v2.md#verified-on-a-cluster). The steps in brackets are those of the [EKS plan](progressive-delivery.md#checks-for-the-next-apply-session), which has more detail on some of them.
 
 | Checks | What | Steps of the EKS plan |
 | --- | --- | --- |
@@ -363,7 +368,7 @@ curl -s http://localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | se
 curl -s http://localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | select(.health != "up") | .scrapePool' | sort | uniq -c
 ```
 
-Expected: every kubelet pool `up`, with one target for each node (`prometheus-allow-to-kubelets`, the rule without a peer). The second command lists only the CoreDNS pool, which is down for a reason that is not a policy: GKE runs kube-dns, which does not serve that port. Anything else is a scrape that a policy drops.
+Expected: every kubelet pool `up`, with one target for each node (`prometheus-allow-to-kubelets`, the rule without a peer). The second command prints nothing: the CoreDNS pool is up on GKE as well, and in the first session all 25 jobs were. A pool that is listed is usually a scrape that a policy drops.
 
 **Check 6. The request path and the denied paths** (step 8). The first two are the positive control for the last two:
 
@@ -670,12 +675,55 @@ In the shell of step 4 of the teardown. The commands print names or counts only.
 
 A project that holds other things lists those too; compare with what was there before the session. If the destroy fails on the subnet or the VPC, something in the list still uses it, usually a firewall rule, a forwarding rule or a network endpoint group.
 
+## First session notes
+
+**No capacity in the zone.** The first apply failed in `europe-north1-a` with `GCE_STOCKOUT`: the zone had no room for the Spot nodes. Set another zone of the region in `terraform.tfvars`, for example `gke_location = "europe-north1-b"`, and plan again. If the cluster already exists in the old zone, the plan replaces it.
+
+**The disk quota.** The [quota check](#the-cpu-and-disk-quotas) has to cover `SSD_TOTAL_GB`, not only the CPUs. The session used `gke_disk_size_gb = 30`, because five nodes at 50 GB would have used a quota of 250 GB before any volume claim. `gke_disk_type = "pd-standard"` takes the boot disks off that quota.
+
+**After a destroy** the KMS key ring stays. Set an unused `gke_kms_name_suffix` before the next apply ([the local tfvars](#the-local-tfvars)).
+
+**Argo CD ran out of memory.** The repo server (512Mi) and the application controller (1Gi) were OOMKilled. Their limits are 1Gi and 2Gi now. The crash of the controller left operations stuck in `Retrying`. The commands to recover, with the explanation in the [Argo CD runbook](argocd.md#recover-a-stuck-operation):
+
+1. List the operations in progress. One is stuck when its message does not change and the time of its next attempt has passed:
+
+   ```bash
+   CTX=<GKE_CONTEXT>
+   kubectl --context "$CTX" -n argocd get applications -o json \
+     | jq -r '.items[] | select(.operation != null) | [.metadata.name, .status.operationState.phase, .status.operationState.startedAt, .status.operationState.message] | @tsv'
+   ```
+
+2. Remove it, both the request and its recorded state, once the controller is ready again:
+
+   ```bash
+   APP=<APPLICATION>     # for example policy-kyverno-in-cluster
+   kubectl --context "$CTX" -n argocd patch application "$APP" --type merge \
+     -p '{"operation":null,"status":{"operationState":null}}'
+   ```
+
+3. If the first command shows no new operation for it after a minute and the Application is still `OutOfSync`, start a sync with the Application's own options:
+
+   ```bash
+   OPERATION="$(kubectl --context "$CTX" -n argocd get application "$APP" -o json | jq -c '{operation: {
+     initiatedBy: {username: "kubectl"},
+     sync: {prune: (.spec.syncPolicy.automated.prune // false), syncOptions: (.spec.syncPolicy.syncOptions // [])},
+     retry: (.spec.syncPolicy.retry // {})}}')"
+   echo "$OPERATION"
+   kubectl --context "$CTX" -n argocd patch application "$APP" --type merge -p "$OPERATION"
+   ```
+
+   Never write an operation with an empty `syncOptions`: it does not fall back to those of the Application. Kyverno's CRDs were applied that way without `ServerSideApply=true` and failed on the annotation limit of 262144 bytes.
+
+**Kyverno stayed `OutOfSync`** after a good sync, on its `policies.kyverno.io` CRDs. The Applications with server-side apply now have `ServerSideDiff=true` ([why](../../platform/argocd/README.md#server-side-apply-and-diff)). That it clears the status has not been seen on a cluster yet: look at it in the next session.
+
 ## Troubleshooting
 
 - **`Unable to connect to the server` or timeout:** your IP is not in `master_authorized_cidrs`, or it changed. Update the variable and apply.
 - **`gke-gcloud-auth-plugin not found`:** install it as described above and make sure it is on your `PATH`.
 - **API not enabled:** a `container.googleapis.com has not been used` error means the prerequisite step was skipped. Enable the API and wait a minute.
 - **KMS key ring already exists:** set an unused `gke_kms_name_suffix` ([the local tfvars](#the-local-tfvars)).
-- **Spot capacity errors or preempted nodes:** set `gke_spot=false` or add capacity in another zone.
+- **`GCE_STOCKOUT`, other Spot capacity errors or preempted nodes:** set another zone in `gke_location` ([notes](#first-session-notes)), or `gke_spot=false`.
+- **`Quota 'SSD_TOTAL_GB' exceeded`:** smaller boot disks or `gke_disk_type = "pd-standard"` ([quotas](#the-cpu-and-disk-quotas)).
+- **Applications stuck in `Retrying`:** see the [first session notes](#first-session-notes).
 - **IP exhaustion errors on node creation:** the pod range allows 64 nodes at the default per-node range; check `kubectl get nodes` and the autoscaler maximum.
 - **`teardown-prep.sh` stops at step 14 or later:** see [leftovers](#leftovers). If it says that a step could not be checked, the `gcloud` command in the message failed: run it yourself to read why.

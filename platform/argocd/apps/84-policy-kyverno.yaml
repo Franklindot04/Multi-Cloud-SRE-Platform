@@ -4,6 +4,8 @@
 # later), so that Kyverno is there when policies arrive. Only clusters labelled platform.example/policy=true get it (off by
 # default; scripts/bootstrap-argocd.sh --enable-policy). The chart's CRDs are larger than the 256 KiB that client-side apply
 # can store in an annotation (clusterpolicies.kyverno.io is about 675 KB), so the Application syncs with ServerSideApply=true.
+# ServerSideDiff=true goes with it (platform/argocd/README.md, "Server-side apply and diff"): without it the policies.kyverno.io CRDs
+# stay OutOfSync on fields that the API server fills in.
 # Kyverno creates its webhook configurations itself, when there are policies; Argo CD does not manage them, so there is nothing to
 # ignore here. scripts/teardown-prep.sh removes them before the cluster goes.
 apiVersion: argoproj.io/v1alpha1
@@ -31,6 +33,8 @@ spec:
       name: 'policy-kyverno-{{ .nameNormalized }}'
       labels:
         platform.example/addon: policy-kyverno
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

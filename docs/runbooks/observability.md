@@ -296,7 +296,7 @@ Before `terraform destroy`, follow the [data layer teardown](data-layer.md#teard
 
 **Prometheus has no pod, or a pod admission error appears in events.** The namespace enforces Pod Security `restricted`. The `Prometheus` object's own pod is created by the operator, and its container settings were not checked offline. Read `kubectl -n observability get events` and `describe statefulset prometheus-kube-prometheus-stack-prometheus`; the message names the setting that was refused. Report it; do not weaken the namespace label to get past it.
 
-**An Application is `OutOfSync` on a CRD, or says an annotation is too long.** The operator's CRDs are larger than client-side apply allows, so the stack Application must sync with `ServerSideApply=true`; `make observability-check` fails if it does not. Look at the sync options of `observability-stack-*`.
+**An Application is `OutOfSync` on a CRD, or says an annotation is too long.** The operator's CRDs are larger than client-side apply allows, so the stack Application must sync with `ServerSideApply=true`; `make observability-check` fails if it does not. Look at the sync options of `observability-stack-*`. If the sync succeeded and the Application is still `OutOfSync`, look for the annotation `argocd.argoproj.io/compare-options: ServerSideDiff=true` ([why](../../platform/argocd/README.md#server-side-apply-and-diff)). If a sync was started by hand, it may have lost the options ([a stuck operation](argocd.md#recover-a-stuck-operation)).
 
 **The monitors Application reports `no matches for kind ServiceMonitor`.** The CRDs are not installed yet because the stack has not synced. It retries; check `observability-stack-*` first.
 

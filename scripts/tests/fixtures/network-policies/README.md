@@ -31,7 +31,7 @@
 
 ## What it does and does not prove
 
-It proves that the rendered policies mean what we intend, under the standard semantics and with the agent's behaviour for Services as it was observed on one cluster. It does not prove that the agent behaves that way in every add-on version, and the policies of this version have not been applied to a cluster yet; see the [network policy runbook](../../../../docs/runbooks/network-policies.md) for the checks to run on a cluster. The GKE mode follows the documentation and has not been compared with any cluster.
+It proves that the rendered policies mean what we intend, under the standard semantics and with the agent's behaviour for Services as it was observed on one cluster. It does not prove that the agent behaves that way in every add-on version, and the policies of this version have not been applied to a cluster yet; see the [network policy runbook](../../../../docs/runbooks/network-policies.md) for the checks to run on a cluster. The GKE mode follows the documentation. The first session on GKE agreed with it on the paths that were tried ([ADR-0032](../../../../docs/adr/0032-network-policies-on-dataplane-v2.md#verified-on-a-cluster)); the whole matrix has not been compared with a cluster.
 
 ## Changing it
 

@@ -110,7 +110,7 @@ Cloud KMS key rings cannot be deleted. Destroying the cluster schedules the key'
 | `spot` | `bool` | `true` | Use Spot VMs. |
 | `min_node_count` / `max_node_count` | `number` | `1` / `3` | Autoscaling bounds per zone. The pool also starts with `min_node_count` nodes; the initial count cannot change without replacing the pool, so set it before the first apply. |
 | `disk_size_gb` | `number` | `50` | Node boot disk size in GiB. |
-| `disk_type` | `string` | `"pd-balanced"` | `pd-standard`, `pd-balanced` or `pd-ssd`. |
+| `disk_type` | `string` | `"pd-balanced"` | `pd-standard`, `pd-balanced` or `pd-ssd`. The last two count against the regional quota `SSD_TOTAL_GB`. |
 | `node_labels` | `map(string)` | `{}` | Kubernetes labels for the nodes. |
 | `labels` | `map(string)` | `{}` | Resource labels merged onto the cluster, nodes and key. |
 

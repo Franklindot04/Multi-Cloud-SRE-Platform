@@ -21,6 +21,8 @@ spec:
       name: 'aws-load-balancer-controller-{{ .nameNormalized }}'
       labels:
         platform.example/addon: aws-load-balancer-controller
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

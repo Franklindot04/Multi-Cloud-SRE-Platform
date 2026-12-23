@@ -26,6 +26,7 @@ module "gke" {
   min_node_count = var.gke_min_node_count
   max_node_count = var.gke_max_node_count
   disk_size_gb   = var.gke_disk_size_gb
+  disk_type      = var.gke_disk_type
 
   labels = {
     project = var.project

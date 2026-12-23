@@ -399,6 +399,28 @@ run "rejects_long_cluster_name" {
   expect_failures = [var.cluster_name]
 }
 
+run "default_disk_type" {
+  command = plan
+
+  assert {
+    condition     = google_container_node_pool.default.node_config[0].disk_type == "pd-balanced"
+    error_message = "The node pool should use pd-balanced boot disks by default."
+  }
+}
+
+run "standard_disk_type" {
+  command = plan
+
+  variables {
+    disk_type = "pd-standard"
+  }
+
+  assert {
+    condition     = google_container_node_pool.default.node_config[0].disk_type == "pd-standard"
+    error_message = "disk_type should reach the boot disks of the node pool."
+  }
+}
+
 run "rejects_invalid_disk_type" {
   command = plan
 

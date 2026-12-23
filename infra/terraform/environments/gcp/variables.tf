@@ -108,9 +108,20 @@ variable "gke_max_node_count" {
 }
 
 variable "gke_disk_size_gb" {
-  description = "Boot disk size in GiB for each GKE node."
+  description = "Boot disk size in GiB for each GKE node. With gke_disk_type pd-balanced or pd-ssd it counts against the regional quota SSD_TOTAL_GB, once for every node."
   type        = number
   default     = 50
+}
+
+variable "gke_disk_type" {
+  description = "Boot disk type of the GKE nodes: pd-standard, pd-balanced or pd-ssd. pd-balanced and pd-ssd count against the regional quota SSD_TOTAL_GB, pd-standard does not."
+  type        = string
+  default     = "pd-balanced"
+
+  validation {
+    condition     = contains(["pd-standard", "pd-balanced", "pd-ssd"], var.gke_disk_type)
+    error_message = "gke_disk_type must be one of: pd-standard, pd-balanced, pd-ssd."
+  }
 }
 
 variable "gke_deletion_protection" {

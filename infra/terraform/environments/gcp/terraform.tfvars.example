@@ -25,6 +25,14 @@ master_authorized_cidrs = ["203.0.113.10/32"]
 gke_min_node_count = 3
 gke_max_node_count = 4
 
+# --- Boot disks and the SSD quota (defaults shown) ---
+
+# pd-balanced and pd-ssd disks count against the regional quota SSD_TOTAL_GB, together with the volumes
+# of the data layer: five nodes with 50 GB use 250 GB of it before any volume claim. With a small quota
+# use 30 GB, or pd-standard, which is slower and does not count there.
+# gke_disk_size_gb = 50
+# gke_disk_type    = "pd-balanced"
+
 # --- KMS key ring ---
 
 # Key rings cannot be deleted, so the ring from an earlier cluster of the same name still exists
@@ -35,7 +43,7 @@ gke_kms_name_suffix = ""
 # --- Optional (defaults shown) ---
 
 # region       = "europe-north1"
-# gke_location = "europe-north1-a"
+# gke_location = "europe-north1-a" # another zone of the region if this one has no capacity (GCE_STOCKOUT)
 # vpc_cidr     = "10.20.0.0/16"
 # gke_spot     = true
 # nat_mode     = "enabled" # the nodes need Cloud NAT while the cluster exists

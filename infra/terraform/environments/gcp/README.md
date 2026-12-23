@@ -8,7 +8,7 @@ Root Terraform stack for the GCP side of the platform. It currently provisions t
 | --- | --- |
 | `backend.tf` | GCS backend, partial configuration |
 | `backend.hcl.example` | Template for the per-environment backend values |
-| `terraform.tfvars.example` | Template for the local `terraform.tfvars`: project ID placeholder, environment, control plane allowlist, node counts and KMS suffix |
+| `terraform.tfvars.example` | Template for the local `terraform.tfvars`: project ID placeholder, environment, control plane allowlist, node counts, KMS suffix and boot disks |
 | `network.tf` | VPC network via the `gcp-network` module |
 | `gke.tf` | GKE cluster via the `gcp-gke` module |
 | `addons-iam.tf` | Service accounts and Workload Identity bindings for the cluster add-ons |
@@ -54,15 +54,18 @@ Derived ranges for `10.20.0.0/16`: nodes `10.20.0.0/20`, services `10.20.16.0/20
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `gke_location` | `europe-north1-a` | A zone for a zonal cluster (cheaper) or a region for a regional one; must be in `region` |
+| `gke_location` | `europe-north1-a` | A zone for a zonal cluster (cheaper) or a region for a regional one; must be in `region`. Pick another zone when this one has no capacity (`GCE_STOCKOUT`) |
 | `gke_release_channel` | `REGULAR` | `RAPID`, `REGULAR` or `STABLE` |
 | `master_authorized_cidrs` | `[]` | CIDRs allowed to reach the public control plane endpoint; add your own `/32` |
 | `gke_machine_type` | `e2-standard-2` | |
 | `gke_spot` | `true` | Spot VMs for the nodes |
 | `gke_min_node_count`, `gke_max_node_count` | `1`, `3` | Autoscaling bounds per zone; the pool starts with the minimum. A full-platform session uses `3` and `4` (see `terraform.tfvars.example`). The maximum must be a whole number of at least 1 and not below the minimum. Changing the minimum after the first apply replaces the node pool |
-| `gke_disk_size_gb` | `50` | |
+| `gke_disk_size_gb` | `50` | Boot disk of each node, in GiB |
+| `gke_disk_type` | `pd-balanced` | `pd-standard`, `pd-balanced` or `pd-ssd` |
 | `gke_deletion_protection` | `false` | |
 | `gke_kms_name_suffix` | `""` | Set a new suffix (for example `-2`) to re-create the cluster after a destroy, since KMS key rings cannot be deleted |
+
+**Boot disks and the SSD quota.** `pd-balanced` and `pd-ssd` disks both count against the regional quota `SSD_TOTAL_GB`, and so do the `pd-balanced` volumes of the data layer. With the default 50 GB, five nodes use 250 GB before the first volume claim. If the quota is tight, set `gke_disk_size_gb = 30`, or `gke_disk_type = "pd-standard"`, which is slower and counts against `DISKS_TOTAL_GB` instead. The [quota check](../../../../docs/runbooks/gcp-gke.md#the-cpu-and-disk-quotas) is in the runbook.
 
 Network resources (VPC, subnet, router, NAT, firewall rules, secondary ranges and the DNS zone) are named `<project>-<environment>`, for example `multi-cloud-sre-dev`, matching the AWS stack. The GKE cluster, its node pool, node service account (`<cluster>-nodes`) and KMS key ring (`<cluster>-gke`) use `cluster_name`, which defaults to the same value. The secondary range names are passed from the network module to the cluster, so they always match. Prerequisites, apply and destroy steps, and the cost note are in the [GCP GKE runbook](../../../../docs/runbooks/gcp-gke.md).
 
@@ -105,12 +108,14 @@ Read the safe values by name with `terraform output -raw <name>`. Several other 
 
 ## Test
 
-Plan-only tests with a mocked provider check the outputs above, that `project_id` is sensitive, and the node count validation:
+Plan-only tests with a mocked provider check the outputs above, that `project_id` is sensitive, and the validation of the node counts and the boot disk type:
 
 ```bash
 terraform init -backend=false
 terraform test
 ```
+
+`terraform test` also reads a local `terraform.tfvars`, so a value that differs from a default can fail a test. `scripts/terraform-test.sh infra/terraform/environments/gcp`, from the repository root, leaves that file out.
 
 ## Validate without a backend
 

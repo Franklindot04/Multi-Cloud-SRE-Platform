@@ -1401,6 +1401,45 @@ PYEOF
   rc=0
   "$contract_py" scripts/chart-contract-check.py waves "$work/apps" platform/argocd/README.md > "$work/cout" 2>&1 || rc=$?
   check "an observability ApplicationSet without a wave fails" test "$rc" -eq 1
+
+  # Server-side diff: every Application that syncs with ServerSideApply=true has ServerSideDiff=true, and each way to lose it is caught.
+  ssd() {
+    rc=0
+    "$contract_py" scripts/chart-contract-check.py server-side-diff "$1" > "$work/cout" 2>&1 || rc=$?
+  }
+  ssd_reset() {
+    rm -rf "$work/apps"
+    cp -R platform/argocd/apps "$work/apps"
+  }
+  ssd platform/argocd/apps
+  check "every real Application with ServerSideApply=true is compared server-side" test "$rc" -eq 0
+  ssd_reset
+  grep -v 'compare-options: ServerSideDiff=true' platform/argocd/apps/84-policy-kyverno.yaml > "$work/apps/84-policy-kyverno.yaml"
+  ssd "$work/apps"
+  check "the Kyverno ApplicationSet without ServerSideDiff fails, and only that one is named" test "$rc" -eq 1 -a "$(grep -c 'FAIL' "$work/cout")" = 1 -a "$(grep -c 'policy-kyverno .*needs the annotation argocd.argoproj.io/compare-options: ServerSideDiff=true' "$work/cout")" = 1
+  sed 's/compare-options: ServerSideDiff=true/compare-options: ServerSideDiff=false/' platform/argocd/apps/84-policy-kyverno.yaml > "$work/apps/84-policy-kyverno.yaml"
+  ssd "$work/apps"
+  check "ServerSideDiff=false fails" test "$rc" -eq 1
+  sed 's/compare-options: ServerSideDiff=true/compare-options: IgnoreExtraneous, ServerSideDiff=true/' platform/argocd/apps/84-policy-kyverno.yaml > "$work/apps/84-policy-kyverno.yaml"
+  ssd "$work/apps"
+  check "a second compare option next to it is accepted" test "$rc" -eq 0
+  # On the ApplicationSet instead of its template the annotation reaches no Application.
+  grep -v 'compare-options: ServerSideDiff=true' platform/argocd/apps/84-policy-kyverno.yaml \
+    | awk '{ print } /sync-wave: "18"/ { print "    argocd.argoproj.io/compare-options: ServerSideDiff=true" }' > "$work/apps/84-policy-kyverno.yaml"
+  check "the misplaced annotation is in the test file" grep -q '^    argocd.argoproj.io/compare-options: ServerSideDiff=true' "$work/apps/84-policy-kyverno.yaml"
+  ssd "$work/apps"
+  check "the annotation on the ApplicationSet instead of its template fails" test "$rc" -eq 1
+  ssd_reset
+  grep -v 'compare-options: ServerSideDiff=true' platform/argocd/apps/00-argocd.yaml > "$work/apps/00-argocd.yaml"
+  ssd "$work/apps"
+  check "a plain Application without it fails too" test "$rc" -eq 1 -a "$(grep -c 'argocd .*00-argocd.yaml' "$work/cout")" = 1
+  ssd_reset
+  grep -v -e 'compare-options: ServerSideDiff=true' -e '- ServerSideApply=true' platform/argocd/apps/84-policy-kyverno.yaml > "$work/apps/84-policy-kyverno.yaml"
+  ssd "$work/apps"
+  check "an Application without server-side apply does not need it" test "$rc" -eq 0
+  mkdir -p "$work/apps-empty"
+  ssd "$work/apps-empty"
+  check "a directory with nothing to check fails instead of passing" test "$rc" -eq 1
 fi
 
 echo "chart-contract-check.py (Alertmanager)"
@@ -5301,6 +5340,46 @@ else
   check "and an annotation only a gcp cluster has, read on every cluster" grep -q '^BAD 79-data-network-policies reads the annotation control-plane-cidr which a aws cluster does not have' "$work/clouds.out"
   check "and an annotation a gcp cluster does not have" grep -q '^BAD 50-aws-load-balancer-controller reads the annotation vpc-id which a gcp cluster does not have' "$work/clouds.out"
 fi
+
+echo "terraform-test.sh (local variable files)"
+
+# A fake terraform that records the directory it is given, what is in it, and whether a relative module resolves.
+tft="$work/terraform-test"
+mkdir -p "$tft/bin" "$tft/tf/environments/local/tests" "$tft/tf/environments/clean/tests" "$tft/tf/modules/net"
+cat > "$tft/bin/terraform" << 'FAKE'
+#!/usr/bin/env bash
+dir="${1#-chdir=}"
+[ "$2" = test ] || exit 0
+{
+  echo "dir $dir"
+  (cd "$dir" && find . -type f | sed 's/^/file /')
+  [ ! -f "$dir/../../modules/net/main.tf" ] || echo "module found"
+} >> "$FAKE_LOG"
+exit "${FAKE_STATUS:-0}"
+FAKE
+chmod +x "$tft/bin/terraform"
+echo 'x' | tee "$tft/tf/modules/net/main.tf" "$tft/tf/environments/clean/main.tf" "$tft/tf/environments/clean/tests/a.tftest.hcl" \
+  "$tft/tf/environments/local/main.tf" "$tft/tf/environments/local/.terraform.lock.hcl" "$tft/tf/environments/local/terraform.tfvars.example" \
+  "$tft/tf/environments/local/terraform.tfvars" "$tft/tf/environments/local/b.auto.tfvars" "$tft/tf/environments/local/tests/c.tfvars.json" \
+  "$tft/tf/environments/local/tests/a.tftest.hcl" > /dev/null
+tft_run() {
+  # tft_run DIR [FAKE_STATUS]
+  rc=0
+  : > "$tft/log"
+  FAKE_LOG="$tft/log" FAKE_STATUS="${2:-0}" PATH="$tft/bin:$PATH" ./scripts/terraform-test.sh "$tft/tf/environments/$1" > "$tft/out" 2>&1 || rc=$?
+}
+tft_run local
+check "a directory with local variable files is tested" test "$rc" -eq 0 -a "$(grep -c '^dir ' "$tft/log")" = 1
+check "without any variable file" test "$(grep -c 'tfvars$\|tfvars.json$' "$tft/log")" = 0
+check "with the code, the lock file, the example and the tests" test "$(grep -c -e '^file ./main.tf$' -e '^file ./.terraform.lock.hcl$' -e '^file ./terraform.tfvars.example$' -e '^file ./tests/a.tftest.hcl$' "$tft/log")" = 4
+check "and its relative modules resolve" grep -q '^module found$' "$tft/log"
+check "the output says so" grep -q 'leaving out the local variable files' "$tft/out"
+check "the variable files are still there" test -f "$tft/tf/environments/local/terraform.tfvars" -a -f "$tft/tf/environments/local/b.auto.tfvars" -a -f "$tft/tf/environments/local/tests/c.tfvars.json"
+check "the copy is removed afterwards" test ! -e "$(sed -n 's/^dir //p' "$tft/log")"
+tft_run local 1
+check "a failing test in the copy fails the script" test "$rc" -ne 0
+tft_run clean
+check "a directory without them is tested in place" grep -qxF "dir $tft/tf/environments/clean" "$tft/log"
 
 echo "chaos framework (scripts/chaos-tests.sh)"
 
