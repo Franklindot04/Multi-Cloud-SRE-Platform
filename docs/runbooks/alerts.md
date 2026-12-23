@@ -352,7 +352,7 @@ The message names the resource that failed and why. In the UI, the Application's
 
 **Likely causes on this platform.** A manifest the API server rejects (a field the CRD of the installed version does not know, an immutable field changed, such as a selector); a Kyverno policy in Enforce that denies it (Audit only warns); a CRD not installed yet because its Application has a later sync wave or did not sync; the AppProject does not allow the kind or the namespace; a hook Job that failed.
 
-**Do first.** Read the message. Fix the manifest in Git: a revert of the commit is the quickest. A resource rejected for an immutable field must be deleted and recreated, which Argo CD does only with `Replace=true`; decide that on purpose, not as a retry. See the [Argo CD runbook](argocd.md).
+**Do first.** Read the message. Fix the manifest in Git: a revert of the commit is the quickest. A resource rejected for an immutable field must be deleted and recreated, which Argo CD does only with `Replace=true`; decide that on purpose, not as a retry. To retry by hand, use the steps in the [Argo CD runbook](argocd.md#recover-a-stuck-operation), which keep the sync options of the Application.
 
 **Escalate** if the Application is one of the platform's own (observability, data, security) and the failure keeps a dependency from being applied.
 
@@ -375,7 +375,7 @@ The second command lists the resources that are not healthy or not in sync.
 
 **Likely causes on this platform.** A sync that keeps failing (`argo-cd-sync-failed` fires as well); a field the cluster changes after the apply that Git does not have, so the diff never closes (an operator default, a mutating webhook); a pod that does not become ready (a Deployment past its progress deadline is `Degraded`); an aborted canary; a PersistentVolumeClaim that does not bind.
 
-**Do first.** For `OutOfSync`, open the diff in the UI (**App diff**) and see which field differs; a field the cluster sets belongs in `ignoreDifferences` of the ApplicationSet, in Git. For `Degraded`, go to the resource that is not healthy and its own runbook section (`pods-pending`, `pod-crash-looping`, the [progressive delivery](progressive-delivery.md#alerts) sections).
+**Do first.** For `OutOfSync`, first look for an operation that hangs in `Retrying` ([recover a stuck operation](argocd.md#recover-a-stuck-operation)). Then open the diff in the UI (**App diff**) and see which field differs; a field the cluster sets belongs in `ignoreDifferences` of the ApplicationSet, in Git. For `Degraded`, go to the resource that is not healthy and its own runbook section (`pods-pending`, `pod-crash-looping`, the [progressive delivery](progressive-delivery.md#alerts) sections).
 
 **Escalate** if a platform Application stays `Degraded` and the cause is in a chart you do not own.
 

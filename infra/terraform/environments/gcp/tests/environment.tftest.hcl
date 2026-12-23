@@ -120,3 +120,49 @@ run "rejects_negative_min" {
 
   expect_failures = [var.gke_min_node_count]
 }
+
+run "default_disk_type" {
+  command = plan
+
+  assert {
+    condition     = var.gke_disk_type == "pd-balanced"
+    error_message = "The nodes should use pd-balanced boot disks by default."
+  }
+}
+
+run "accepts_standard_disks" {
+  command = plan
+
+  variables {
+    gke_disk_type    = "pd-standard"
+    gke_disk_size_gb = 30
+  }
+
+  assert {
+    condition     = var.gke_disk_type == "pd-standard" && var.gke_disk_size_gb == 30
+    error_message = "Smaller boot disks outside the SSD quota must be accepted."
+  }
+}
+
+run "accepts_ssd_disks" {
+  command = plan
+
+  variables {
+    gke_disk_type = "pd-ssd"
+  }
+
+  assert {
+    condition     = var.gke_disk_type == "pd-ssd"
+    error_message = "pd-ssd must be accepted."
+  }
+}
+
+run "rejects_unknown_disk_type" {
+  command = plan
+
+  variables {
+    gke_disk_type = "local-ssd"
+  }
+
+  expect_failures = [var.gke_disk_type]
+}

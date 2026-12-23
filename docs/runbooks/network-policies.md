@@ -177,7 +177,7 @@ Every Application must be `Synced` and `Healthy`, including the policy Applicati
 
 ## On GKE Dataplane V2
 
-The same namespaces have policies on GKE, with the same names, except `external-secrets`, whose operator is refused there. The rules look different, because Dataplane V2 matches the pod behind a Service and an `ipBlock` never matches a pod or a Service. The reasons, the sources and what is only inferred are in [ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md). **None of this has run on a GKE cluster yet.**
+The same namespaces have policies on GKE, with the same names, except `external-secrets`, whose operator is refused there. The rules look different, because Dataplane V2 matches the pod behind a Service and an `ipBlock` never matches a pod or a Service. The reasons and the sources are in [ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md), with [what the first session on GKE confirmed](../adr/0032-network-policies-on-dataplane-v2.md#verified-on-a-cluster).
 
 Use the `probe` function above with the GKE context. Go in this order and stop at the first check that fails: a later one cannot be trusted while an earlier one is wrong.
 
@@ -227,7 +227,7 @@ Use the `probe` function above with the GKE context. Go in this order and stop a
    ```
 
    The webhooks fail open, so the request is accepted either way. It is the time it takes and the log that tell: with the path open it returns at once, and the log of the admission controller (`kubectl -n kyverno logs deploy/kyverno-admission-controller --since=2m`) has no timeouts. A pause of about ten seconds, the timeout of the webhook, means that the call was dropped. Look for the source in the network policy log. If it is an address of the control plane and not an agent, the assumption in ADR-0032 is wrong: turn the Kyverno policies off ([roll back](#roll-back)) and report it.
-8. **The Prometheus targets,** as [above](#4-prometheus-targets). The kubelet and cAdvisor targets prove `prometheus-allow-to-kubelets`, the rule without a peer. The API server target proves `allow-kube-api-prometheus`, because on GKE there is no `prometheus-allow-to-apiserver-endpoints`. The target of the Argo CD application controller proves `prometheus-allow-to-argocd`. The CoreDNS target is expected to be down for a reason that is not a policy: the DNS pods of GKE are kube-dns and do not serve the CoreDNS metrics port.
+8. **The Prometheus targets,** as [above](#4-prometheus-targets). The kubelet and cAdvisor targets prove `prometheus-allow-to-kubelets`, the rule without a peer. The API server target proves `allow-kube-api-prometheus`, because on GKE there is no `prometheus-allow-to-apiserver-endpoints`. The target of the Argo CD application controller proves `prometheus-allow-to-argocd`. The CoreDNS target is up on GKE too (2 of 2 in the first session) and proves `prometheus-allow-to-coredns`. No target is expected to be down.
 9. **The nodes stay closed.** `admission-allow-internet-https` gives the Kyverno admission controller the internet on TCP 443 and must not give it the nodes. Take the internal address of a node from `kubectl get nodes -o wide`. The first command is the positive control and must print `OPEN`, the second must print `closed`:
 
    ```bash

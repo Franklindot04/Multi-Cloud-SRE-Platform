@@ -2,7 +2,7 @@
 
 Turns on the Kyverno policy engine and the admission policies for the `shop` namespace, checks them, reads their reports, moves a policy from Audit to Enforce, and takes them away. What they are and why is in [ADR-0025](../adr/0025-admission-policies.md); the chart READMEs are [`platform/security/kyverno`](../../platform/security/kyverno/README.md), [`platform/security/policies`](../../platform/security/policies/README.md) and [`platform/security/network-policies`](../../platform/security/network-policies/README.md).
 
-**Nothing in this runbook has been run on a cluster.** Kyverno has not been applied to one, and the project documents Kubernetes 1.33 to 1.35 for this release while the cluster runs 1.37, so **compatibility is unconfirmed**. The commands are written from the charts and the Kubernetes and Kyverno APIs. Every check below is marked "not run" until someone runs it and writes down what differs; the output is not shown on purpose, because none has been seen. A difference is a finding.
+**The checks in this runbook have not been run on EKS.** Kyverno has run on GKE with Kubernetes 1.36, where its metrics targets were up and admission requests reached it ([ADR-0032](../adr/0032-network-policies-on-dataplane-v2.md#verified-on-a-cluster)). The project documents Kubernetes 1.33 to 1.35 for this release while the EKS cluster runs 1.37, so **compatibility with 1.37 is unconfirmed**. The commands are written from the charts and the Kubernetes and Kyverno APIs. Every check below is marked "not run" until someone runs it and writes down what differs; the output is not shown on purpose, because none has been seen. A difference is a finding.
 
 Everything is off unless the cluster Secret carries the label `platform.example/policy=true`. All six policies are in **Audit**: they record results and block nothing.
 
@@ -177,7 +177,7 @@ Kyverno's webhook configurations and its policies must go before the namespaces 
 
 ## What has not been run
 
-- Kyverno on a cluster, and compatibility with Kubernetes 1.37 (the project documents 1.33 to 1.35).
+- Kyverno on EKS, and compatibility with Kubernetes 1.37 (the project documents 1.33 to 1.35).
 - A real signature verification, and the predicate types of our attestations.
 - Admission of an ephemeral container through the real webhook.
 - Autogen on the cluster (the Kyverno CLI applies it in `kyverno test`, not in `kyverno apply`).

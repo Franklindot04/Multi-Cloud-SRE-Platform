@@ -22,6 +22,8 @@ spec:
       name: 'data-rabbitmq-operator-{{ .nameNormalized }}'
       labels:
         platform.example/addon: data-rabbitmq-operator
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

@@ -246,7 +246,7 @@ variable "disk_size_gb" {
 }
 
 variable "disk_type" {
-  description = "Boot disk type for each node."
+  description = "Boot disk type for each node. pd-balanced and pd-ssd count against the regional quota SSD_TOTAL_GB, pd-standard does not."
   type        = string
   default     = "pd-balanced"
 

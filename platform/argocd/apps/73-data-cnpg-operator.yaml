@@ -22,6 +22,8 @@ spec:
       name: 'data-cnpg-operator-{{ .nameNormalized }}'
       labels:
         platform.example/addon: data-cnpg-operator
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

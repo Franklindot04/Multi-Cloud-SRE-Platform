@@ -14,10 +14,15 @@ override.tf.json
 *_override.tf.json
 .terraformrc
 terraform.rc
+# Plan files hold the values of the stack, sensitive ones included
 *.tfplan
+*.plan
 tfplan
 # Real backend config is local only; the committed template is backend.hcl.example
 backend.*.hcl
+# The bootstrap stacks start on local state; the backend.tf written for the migration names the state bucket and is local only.
+# The backend.tf of the environment stacks has no values and is committed.
+infra/terraform/bootstrap/*/backend.tf
 # .terraform.lock.hcl is committed for root stacks only; modules inherit provider pins from the stack
 infra/terraform/modules/**/.terraform.lock.hcl
 

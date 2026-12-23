@@ -18,6 +18,11 @@ a successful `helm template` reveals:
                       one: secrets before postgres, valkey and rabbitmq; the credential copy after rabbitmq;
                       operators before what they run; the Grafana secret and the Prometheus Operator CRDs before
                       what needs them; every wave agrees with the table in the README.
+  server-side-diff APPS_DIR
+                      every Application that syncs with ServerSideApply=true is also compared with a server-side dry
+                      run: the annotation argocd.argoproj.io/compare-options has ServerSideDiff=true, for an
+                      ApplicationSet on its template. Without it Argo CD reports fields that the API server fills in
+                      as differences, and an Application with large CRDs stays OutOfSync after a good sync.
 
 The observability charts (platform/observability) add checks on the rendered output:
 
@@ -214,6 +219,7 @@ Usage: helm template ... | chart-contract-check.py hooks|secret-jobs|postgres-ga
        helm template ... | chart-contract-check.py dashboards LABEL DASHBOARD_DIR STACK_VALUES SOURCE...
        helm template ... | chart-contract-check.py slo-rules LABEL SOURCE...
        chart-contract-check.py waves platform/argocd/apps platform/argocd/README.md
+       chart-contract-check.py server-side-diff platform/argocd/apps
 """
 
 import base64
@@ -232,6 +238,7 @@ yaml.SafeLoader.add_constructor("tag:yaml.org,2002:value", lambda loader, node: 
 HELM_HOOK = "helm.sh/hook"
 ARGO_HOOK = "argocd.argoproj.io/hook"
 WAVE = "argocd.argoproj.io/sync-wave"
+COMPARE_OPTIONS = "argocd.argoproj.io/compare-options"
 WRITE_VERBS = {"create", "patch", "update", "*"}
 
 
@@ -1982,6 +1989,31 @@ def table_waves(readme):
     return waves
 
 
+def check_server_side_diff(apps_dir):
+    problems = []
+    found = 0
+    for path in sorted(glob.glob(apps_dir + "/*.yaml")):
+        for d in yaml.safe_load_all(open(path, encoding="utf-8")):
+            if not isinstance(d, dict) or d.get("kind") not in ("Application", "ApplicationSet"):
+                continue
+            # The controller reads the annotation of the Application; on the ApplicationSet itself it does nothing.
+            app = d if d["kind"] == "Application" else (d.get("spec") or {}).get("template") or {}
+            sync = (app.get("spec") or {}).get("syncPolicy") or {}
+            if "ServerSideApply=true" not in (sync.get("syncOptions") or []):
+                continue
+            found += 1
+            options = [o.strip() for o in str(annotations(app).get(COMPARE_OPTIONS, "")).split(",")]
+            if "ServerSideDiff=true" not in options:
+                problems.append(
+                    "{} ({}) syncs with ServerSideApply=true, so its Application needs the annotation {}: ServerSideDiff=true".format(
+                        d["metadata"]["name"], path, COMPARE_OPTIONS
+                    )
+                )
+    if not found:
+        problems.append("no Application with ServerSideApply=true found in {}".format(apps_dir))
+    return problems
+
+
 def check_waves(apps_dir, readme):
     problems = []
     actual = {}
@@ -3141,6 +3173,8 @@ def main(argv):
         problems = check_remediation_rbac(load_stdin(), argv[2], argv[3])
     elif len(argv) == 4 and argv[1] == "waves":
         problems = check_waves(argv[2], argv[3])
+    elif len(argv) == 3 and argv[1] == "server-side-diff":
+        problems = check_server_side_diff(argv[2])
     elif len(argv) == 3 and argv[1] == "loki-queries":
         for dashboard, title, expr, kind in loki_queries(argv[2]):
             print("\t".join((dashboard, title, kind, expr)))

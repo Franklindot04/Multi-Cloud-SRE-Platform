@@ -31,6 +31,8 @@ spec:
       name: 'delivery-argo-rollouts-{{ .nameNormalized }}'
       labels:
         platform.example/addon: delivery-argo-rollouts
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:

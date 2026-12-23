@@ -1,6 +1,6 @@
 # Argo CD
 
-Installs the Argo CD hub on the EKS cluster, registers the cluster, and lets Argo CD deploy the baseline add-ons from Git. Covers verification, registering GKE later, upgrades and teardown.
+Installs the Argo CD hub on the EKS cluster, registers the cluster, and lets Argo CD deploy the baseline add-ons from Git. Covers verification, recovering a stuck operation, registering GKE later, upgrades and teardown.
 
 In the GCP stage the same script installs Argo CD on the GKE cluster as its own hub, with `--cloud gcp` ([ADR-0031](../adr/0031-argocd-hub-on-gke.md)). The prerequisites, commands and differences are in the [GCP GKE runbook](gcp-gke.md#bootstrap-argo-cd); the commands on this page that call `aws` are for EKS.
 
@@ -124,6 +124,54 @@ aws elbv2 describe-load-balancers --region <REGION> --query 'LoadBalancers[].Loa
 aws elbv2 describe-target-groups --region <REGION> --query 'TargetGroups[].TargetGroupName'
 ```
 
+## Recover a stuck operation
+
+When the application controller or the repo server is killed in the middle of a sync, the operation can stay in `Retrying` and no new sync starts. It happened in the first GKE session, where both ran out of memory ([notes](gcp-gke.md#first-session-notes)). A retry also keeps the commit and the sync options the operation started with, so a fix merged since then does not reach it.
+
+1. **See it.** The first command lists the restarts and the reason of the last one, the second every Application with an operation in progress:
+
+   ```bash
+   kubectl --context <CTX> -n argocd get pods -l 'app.kubernetes.io/name in (argocd-application-controller, argocd-repo-server)' \
+     -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[0].restartCount}{" "}{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'
+   kubectl --context <CTX> -n argocd get applications -o json \
+     | jq -r '.items[] | select(.operation != null) | [.metadata.name, .status.operationState.phase, .status.operationState.startedAt, .status.operationState.message] | @tsv'
+   ```
+
+   An operation is stuck when its message does not change and the time of its next attempt has passed. `OOMKilled` as the reason means the memory limit has to go up first (`platform/argocd/install/values.yaml`), or it happens again.
+
+2. **Remove it,** once both pods are ready. **Terminate** in the UI, or `argocd app terminate-op <APPLICATION>`, is the normal way. If that does not end it, take it off the Application:
+
+   ```bash
+   APP=<APPLICATION>     # for example policy-kyverno-in-cluster
+   kubectl --context <CTX> -n argocd patch application "$APP" --type merge \
+     -p '{"operation":null,"status":{"operationState":null}}'
+   kubectl --context <CTX> -n argocd get application "$APP" -o jsonpath='{.operation}{"\n"}{.status.operationState.phase}{"\n"}'
+   ```
+
+   Both fields have to go. The controller resumes from `status.operationState` while its phase is `Running`, with the old options, even when a new operation was written. This removes the record of the operation and no resource. Expected: two empty lines, or a new operation, because an Application with automated sync that is `OutOfSync` starts one by itself with its own options. In that case skip the next step.
+
+3. **Start a sync by hand,** only when no operation is left. The controller takes the sync options from the operation and not from the Application: with an empty or missing `syncOptions` it applies without any. Kyverno's CRDs were then applied client-side and failed on the annotation limit of 262144 bytes. So copy the options from the Application:
+
+   ```bash
+   OPERATION="$(kubectl --context <CTX> -n argocd get application "$APP" -o json | jq -c '{operation: {
+     initiatedBy: {username: "kubectl"},
+     sync: {prune: (.spec.syncPolicy.automated.prune // false), syncOptions: (.spec.syncPolicy.syncOptions // [])},
+     retry: (.spec.syncPolicy.retry // {})}}')"
+   echo "$OPERATION"
+   kubectl --context <CTX> -n argocd patch application "$APP" --type merge -p "$OPERATION"
+   ```
+
+   Read the printed operation before the patch: for Kyverno the list has to hold `ServerSideApply=true`. **Sync** in the UI with the options left as they are, and `argocd app sync`, take them from the Application too.
+
+4. **Check it:**
+
+   ```bash
+   kubectl --context <CTX> -n argocd get application "$APP" \
+     -o jsonpath='{.status.operationState.phase}{" "}{.status.operationState.operation.sync.syncOptions}{"\n"}{.status.sync.status}{" "}{.status.health.status}{"\n"}'
+   ```
+
+   Expected: `Succeeded` and the options of the Application, then `Synced Healthy`.
+
 ## Register GKE later
 
 This is for one hub that manages both clouds, which the cross-cloud stage may return to. **Do not register a GKE cluster that runs its own Argo CD** (`--cloud gcp`): two controllers would sync and prune the same objects. Remove Argo CD from it first ([ADR-0031](../adr/0031-argocd-hub-on-gke.md)).
@@ -223,6 +271,8 @@ Delete everything that makes AWS create load balancers **while the load balancer
 ## Troubleshooting
 
 - **Application `OutOfSync` with a CRD error:** the CRD may not exist yet; the issuers chart waits for cert-manager, and retries with backoff clear the rest. Check `kubectl -n argocd describe application <name>`.
+- **An Application stays in `Retrying`, or a sync started by hand fails with `metadata.annotations: Too long`:** see [recover a stuck operation](#recover-a-stuck-operation).
+- **`OutOfSync` right after a successful sync, on CRDs:** the Application syncs with `ServerSideApply=true` and has no `ServerSideDiff=true` ([why](../../platform/argocd/README.md#server-side-apply-and-diff)).
 - **`cert-manager-issuers` stuck in PreSync:** the wait Job could not find cert-manager's CRDs or webhook. Check `kubectl -n cert-manager get jobs,pods` and that the `cert-manager` Application is Healthy.
 - **No Applications appear:** the cluster Secret is missing labels. Check `kubectl -n argocd get secret cluster-in-cluster --show-labels` for `platform.example/managed=true` and `platform.example/cloud=aws` (`gcp` on GKE).
 - **Load balancer controller crash-loops:** the `cluster-name`, `region`, `vpc-id` or `lbc-role-arn` annotation is empty; re-run the bootstrap script after fixing the Terraform outputs.

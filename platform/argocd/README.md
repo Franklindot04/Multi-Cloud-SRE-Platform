@@ -19,7 +19,7 @@ From the chart's own changelog (read on 2026-10-26):
 - **9.1.0:** upgrading an existing install that uses `redis-ha` complains about an immutable selector on `argocd-redis-ha-haproxy`. This only affects an upgrade of a running HA install; a fresh HA install (`values-ha.yaml`) is unaffected. The chart notes that server-side diffing must be off while fixing it.
 - **9.0.0:** the `configs.params` defaults were removed from the chart (the interface is unchanged), and `applicationsetcontroller.policy` now follows upstream, whose default allows the ApplicationSet controller to create, update and delete Applications. This platform relies on that default.
 - **8.0.0:** the chart moved to Argo CD 3.x. Read the upstream v2.14 to 3.0 upgrade notes when moving between major versions.
-- **CRDs:** the chart annotates its CRDs for server-side apply, which is needed because the ApplicationSet CRD exceeds the client-side apply size limit. The self-managing Application also syncs with `ServerSideApply=true`.
+- **CRDs:** the chart annotates its CRDs for server-side apply, which is needed because the ApplicationSet CRD exceeds the client-side apply size limit. The self-managing Application also syncs with `ServerSideApply=true`, and is compared [the same way](#server-side-apply-and-diff).
 
 The changelog has no entries about sync waves or multi-source applications. This platform does not use multi-source applications: each Application has one source (a wrapper chart in this repository), and cluster identifiers are passed as Helm parameters. Sync waves are used as described below.
 
@@ -122,6 +122,17 @@ Waves order how the ApplicationSets are created; each generated Application then
 - Argo CD's built-in health checks for cert-manager resources mark an issuer Healthy only when it is Ready.
 - cert-manager is applied server-side (`ServerSideApply=true`) because of its large CRDs.
 
+### Server-side apply and diff
+
+Ten Applications sync with `ServerSideApply=true`: `argocd`, `cert-manager-aws`, `cert-manager-gcp`, `aws-load-balancer-controller`, `data-cnpg-operator`, `data-rabbitmq-operator`, `policy-kyverno`, `eso-operator`, `observability-stack` and `delivery-argo-rollouts`. Each of them also has the annotation `argocd.argoproj.io/compare-options: ServerSideDiff=true`, for an ApplicationSet in its template.
+
+- **Why.** Without it, Argo CD compares an Application with server-side apply through the structured merge diff. The API server fills in default values in CRDs, and that comparison counts them as differences: on GKE, Kyverno stayed `OutOfSync` after a successful sync. With the option, Argo CD asks the API server for a dry run of the apply and compares its answer with the live object.
+- **Why all ten.** They all ship CRDs or webhooks and would all use the same comparison. The [documentation for v3.5.6](https://github.com/argoproj/argo-cd/blob/v3.5.6/docs/user-guide/diff-strategies.md) says that the structured merge diff is discontinued in favour of the server-side diff, names CRDs with default values as its weak point, and lists the server-side diff as stable since v3.1.0.
+- **Why not for every Application.** The others use client-side apply and compare cleanly. The controller-wide setting `controller.diff.server.side` would change them too.
+- **What it costs.** A dry-run request to the API server for each object when something changed; the results are cached. The dry run passes the admission webhooks, so a request that is refused there shows as a `ComparisonError` before the sync. `ignoreDifferences` still applies.
+
+`make argocd-check` fails if an Application has `ServerSideApply=true` without the option.
+
 `ignoreDifferences` is used only where something else legitimately rewrites a field: the webhook CA bundle written by cainjector, the load balancer controller's per-render webhook certificate, and the Secrets that Argo CD itself maintains.
 
 ## Access and security posture
@@ -142,4 +153,4 @@ make argocd-check
 
 The metrics and logging stack has its own check, `make observability-check` (see [`platform/observability`](../observability)).
 
-Runs `helm lint`, `helm template` and `kubeconform` on the install chart (default and HA values), `kubeconform` on every Application, ApplicationSet and AppProject (with Argo CD CRD schemas from the pinned `datreeio/CRDs-catalog` commit `3eb90d47`), `yamllint`, `shellcheck` (through `scripts/shellcheck.sh`: `-S style`, version 0.11.0, the same as CI), and a render test: every referenced path and values file exists, every project is defined, and every templated Helm parameter changes the rendered output of its chart. Missing tools are skipped.
+Runs `helm lint`, `helm template` and `kubeconform` on the install chart (default and HA values), `kubeconform` on every Application, ApplicationSet and AppProject (with Argo CD CRD schemas from the pinned `datreeio/CRDs-catalog` commit `3eb90d47`), `yamllint`, `shellcheck` (through `scripts/shellcheck.sh`: `-S style`, version 0.11.0, the same as CI), and a render test: every referenced path and values file exists, every project is defined, and every templated Helm parameter changes the rendered output of its chart. It also compares the sync waves with the table above and checks that every Application with `ServerSideApply=true` has `ServerSideDiff=true`. Missing tools are skipped.

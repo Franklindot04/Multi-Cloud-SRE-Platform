@@ -32,7 +32,7 @@ Other inputs: `region`, `project`, `owner`, `state_bucket_name`.
 
 The stack starts on local state. After the apply, move its state into the new bucket:
 
-1. Create `backend.tf` in this directory (local to the maintainer's checkout):
+1. Create `backend.tf` in this directory (the file is local to the maintainer's checkout and ignored by Git, because it names the state bucket):
 
    ```hcl
    terraform {

@@ -24,6 +24,8 @@ spec:
       name: 'observability-stack-{{ .nameNormalized }}'
       labels:
         platform.example/addon: observability-stack
+      annotations:
+        argocd.argoproj.io/compare-options: ServerSideDiff=true
       finalizers:
         - resources-finalizer.argocd.argoproj.io
     spec:
